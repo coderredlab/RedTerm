@@ -28,6 +28,7 @@
   import { AnsiParser, type Cell, type TerminalOscEvent, type TerminalSnapshot } from "./ansi-parser";
   import { decodeTerminalSnapshot, encodeTerminalSnapshot } from "./snapshot-codec";
   import { shouldShowTerminalNotification } from "./osc-notifications";
+  import { canPaceTextChunks, TextFramePacer } from './text-frame-pacer';
   import { CanvasRenderer } from './CanvasRenderer';
   import {
     MAX_CLIPBOARD_IMAGE_BYTES,
@@ -218,7 +219,9 @@
       const cursorHeight = (sizing?.scale ?? 1) * charHeight;
       if (cursorTop + cursorHeight <= 0 || cursorTop >= (scrollContainer?.clientHeight ?? viewportHeight)) return;
       cursorVisible = !cursorVisible;
-      requestRedraw();
+      // A queued frame will paint the new phase at the correct position.
+      if (redrawPending || updatePending || top !== viewportTop) return;
+      renderer.blinkCursor(cursorVisible, cursorPos.x, screenY, buffer[cursorPos.y]?.[cursorPos.x]);
     }, 530);
   });
   let sessionId: string | null = null;
@@ -233,7 +236,6 @@
   // Render state
   let buffer = $state.raw<Cell[][]>([]);
   let cursorPos = $state({ x: 0, y: 0 });
-  let prevCursorY = 0;
   let rendererSized = false;
   let cols = $state(80);
   let rows = $state(24);
@@ -868,7 +870,7 @@
         ctrlKey: modifiers?.ctrlKey,
         metaKey: modifiers?.metaKey,
       }),
-      true,
+      "pointer",
     );
   }
 
@@ -890,7 +892,7 @@
         ctrlKey: modifiers.ctrlKey,
         metaKey: modifiers.metaKey,
       }),
-      true,
+      "pointer",
     );
   }
 
@@ -1166,7 +1168,19 @@
   // Selection drag handles are a touch UX (mobile); the desktop build
   // selects by mouse drag directly.
   const isDesktopTarget = import.meta.env.VITE_REDTERM_TARGET === "desktop";
+  const textPacer = isDesktopTarget && /Linux/.test(navigator.userAgent) ? new TextFramePacer() : null;
   const isAndroidTarget = !isDesktopTarget && /Android/i.test(navigator.userAgent);
+
+  let bottomScrollTop: number | null = null;
+
+  function syncContentHeight(height: number) {
+    if (!heightFiller) return;
+    const value = String(height) + "px";
+    if (heightFiller.style.height !== value) {
+      heightFiller.style.height = value;
+      bottomScrollTop = null;
+    }
+  }
 
   function redrawCanvas(force = false) {
     if (!renderer || !parser) return;
@@ -1177,11 +1191,7 @@
     const buf = parser.getFullBuffer();
     if (buf.length === 0) return;
 
-    // heightFiller를 최신 버퍼에 맞게 동기화 (DOM write만 — reflow 없음)
-    const totalHeight = buf.length * charHeight;
-    if (heightFiller) {
-      heightFiller.style.height = `${totalHeight}px`;
-    }
+    syncContentHeight(buf.length * charHeight);
 
     // viewportTop 동기화 (scrollTop read만 — scrollHeight 안 읽어서 reflow 최소화)
     if (scrollContainer) {
@@ -1210,7 +1220,7 @@
     if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
       const cursorScreenY = cursorPos.y - startRow;
       if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
-        renderer.drawCursor(cursorPos.x, cursorScreenY, isDesktopTarget, buf[cursorPos.y]?.[cursorPos.x]);
+        renderer.drawCursor(cursorPos.x, cursorScreenY, buf[cursorPos.y]?.[cursorPos.x]);
       }
     }
 
@@ -1426,7 +1436,7 @@
           if (buf.length === 0) return;
 
           const totalHeight = buf.length * charHeight;
-          if (heightFiller) heightFiller.style.height = `${totalHeight}px`;
+          syncContentHeight(totalHeight);
           if (scrollContainer) {
             scrollContainer.scrollTop = scrollContainer.scrollHeight;
             viewportTop = scrollContainer.scrollTop;
@@ -1456,7 +1466,7 @@
           if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
             const cursorScreenY = cursorPos.y - startRow;
             if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
-              renderer.drawCursor(cursorPos.x, cursorScreenY, isDesktopTarget, buf[cursorPos.y]?.[cursorPos.x]);
+              renderer.drawCursor(cursorPos.x, cursorScreenY, buf[cursorPos.y]?.[cursorPos.x]);
             }
           }
           renderer.endDraw();
@@ -1517,9 +1527,7 @@
     if (scrollContainer && parser) {
       const cursorFullY = parser.getScrollbackLength() + parser.getCursor().y;
       const totalHeight = (parser.getScrollbackLength() + rows) * charHeight;
-      if (heightFiller) {
-        heightFiller.style.height = `${totalHeight}px`;
-      }
+      syncContentHeight(totalHeight);
       const cursorPixelY = cursorFullY * charHeight;
       const viewportBottom = scrollContainer.scrollTop + scrollContainer.clientHeight;
       if (cursorPixelY >= viewportBottom || cursorPixelY < scrollContainer.scrollTop) {
@@ -1533,6 +1541,7 @@
 
   function calculateSize() {
     if (!terminalContainer) return;
+    bottomScrollTop = null;
 
     const rect = terminalContainer.getBoundingClientRect();
     const availableWidth = rect.width - TERMINAL_HORIZONTAL_PADDING_PX * 2;
@@ -1648,7 +1657,6 @@
   let synchronizedOutputTimer: number | null = null;
   let imageAnimationTimer: number | null = null;
   let lastNonBottomRenderAt = 0;
-  let prevScrollbackLength = 0;
   const NON_BOTTOM_RENDER_INTERVAL_MS = 90;
   const SYNCHRONIZED_OUTPUT_TIMEOUT_MS = 150;
   const MIN_IMAGE_ANIMATION_DELAY_MS = 16;
@@ -1851,13 +1859,26 @@
     if (!force && updatePending) return;
     updatePending = true;
 
-    requestAnimationFrame(() => {
+    requestAnimationFrame((frameTime) => {
       updatePending = false;
       if (!parser || !renderer) return;
 
       // Parse within a fixed per-frame budget. Synchronized-output markers
       // still pass through this path, so a closing marker cannot deadlock.
-      if (pendingDataHead < pendingDataChunks.length) {
+      const receivedOutput = pendingDataHead < pendingDataChunks.length;
+      // WebKitGTK composites a whole surface per canvas change. Coalesce
+      // small text bursts *before* mutating the parser: pointer hit-testing
+      // must see the same URLs and file paths as the displayed cells.
+      if (textPacer?.defer(frameTime,
+        receivedOutput && !force && nearBottom && !sshDataPaused && !selectionMode &&
+        !isComposing && terminalSurfaceVisible && renderer.hasTextFrame() &&
+        !parser.isSynchronizedOutput() && pendingDataCharacters <= 4096 &&
+        canPaceTextChunks(pendingDataChunks, pendingDataHead))) {
+        // Leave the bytes queued. Even a final quiet burst gets another RAF.
+        updateBuffer();
+        return;
+      }
+      if (receivedOutput) {
         processPendingOutputSlice(force);
         if (sessionId) {
           terminalModesStore.setAppCursorMode(
@@ -1890,28 +1911,28 @@
       }
 
       const newScrollbackLength = parser.getScrollbackLength();
-      prevScrollbackLength = newScrollbackLength;
 
       const newBuffer = parser.getFullBuffer();
       buffer = newBuffer;
-      const nextCursor = { ...parser.getFullCursor() };
+      const nextCursor = parser.getFullCursor();
       followCommittedHangulEcho(nextCursor);
-      cursorPos = nextCursor;
+      if (nextCursor.x !== cursorPos.x || nextCursor.y !== cursorPos.y) {
+        cursorPos = { ...nextCursor };
+      }
       parserCursorVisible = parser.isCursorVisible();
 
-      // height filler 업데이트 (네이티브 스크롤을 위한 가상 높이)
-      const totalHeight = newBuffer.length * charHeight;
-      if (heightFiller) {
-        heightFiller.style.height = `${totalHeight}px`;
-      }
-
-      // stick to bottom: 스크롤 먼저 → 렌더는 정확한 viewportTop으로
-      if (scrollContainer && shouldStickToBottom) {
-        scrollContainer.scrollTop = scrollContainer.scrollHeight;
-        viewportTop = scrollContainer.scrollTop;
-      } else if (scrollContainer) {
-        // 스크롤 중이 아니어도 viewportTop을 최신 scrollTop으로 동기화 (잔상 방지)
-        viewportTop = scrollContainer.scrollTop;
+      syncContentHeight(newBuffer.length * charHeight);
+      if (scrollContainer) {
+        // Reuse the browser-clamped bottom until the content, viewport or
+        // scroll position changes. Avoid forcing a layout on every PTY write.
+        const top = scrollContainer.scrollTop;
+        if (shouldStickToBottom && autoStickToBottom && (force || top !== bottomScrollTop)) {
+          scrollContainer.scrollTop = scrollContainer.scrollHeight;
+          bottomScrollTop = scrollContainer.scrollTop;
+          viewportTop = bottomScrollTop;
+        } else {
+          viewportTop = top;
+        }
       }
 
       // visible range 계산
@@ -1925,28 +1946,35 @@
       // 숨은 표면은 raster를 생략한다 — 파싱과 상태 갱신은 계속 실행되며,
       // drawImages가 디코드 이미지 캐시를 다시 채우지 않도록 한다.
       if (terminalSurfaceVisible) {
-        renderer.clear();
-        renderer.beginDraw(fracOffsetY);
         const images = parser.getImages(startRow, endRow);
-        renderer.drawImages(images, startRow, endRow, 'background');
-        renderer.drawVisibleRowBackgrounds(newBuffer, startRow, endRow);
-        renderer.drawImages(images, startRow, endRow, 'below');
-        renderer.drawVisibleRowText(newBuffer, startRow, endRow);
-        renderer.drawImages(images, startRow, endRow, 'above');
-      }
-      prevCursorY = cursorPos.y;
-
-      drawSelectionIfActive(startRow);
-
-      // 커서 그리기
-      const cursorScreenY = cursorPos.y - startRow;
-      if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
-        if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
-          renderer.drawCursor(cursorPos.x, cursorScreenY, isDesktopTarget, newBuffer[cursorPos.y]?.[cursorPos.x]);
+        const dirty = parser.getDirtyRows();
+        const plain = !force && !selectionMode && images.length === 0 &&
+          renderer.isPlainText(newBuffer, startRow, endRow, newScrollbackLength, dirty);
+        if (plain) {
+          renderer.drawTextFrame(newBuffer, startRow, endRow, fracOffsetY,
+            newScrollbackLength, dirty);
+        } else {
+          renderer.clear();
+          renderer.beginDraw(fracOffsetY);
+          renderer.drawImages(images, startRow, endRow, 'background');
+          renderer.drawVisibleRowBackgrounds(newBuffer, startRow, endRow);
+          renderer.drawImages(images, startRow, endRow, 'below');
+          renderer.drawVisibleRowText(newBuffer, startRow, endRow);
+          renderer.drawImages(images, startRow, endRow, 'above');
         }
-      }
 
-      renderer.endDraw();
+        drawSelectionIfActive(startRow);
+
+        // 커서 그리기
+        const cursorScreenY = cursorPos.y - startRow;
+        if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
+          if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
+            renderer.drawCursor(cursorPos.x, cursorScreenY, newBuffer[cursorPos.y]?.[cursorPos.x]);
+          }
+        }
+
+        renderer.endDraw();
+      }
       parser.clearDirtyRows();
       scheduleImageAnimation();
       if (pendingDataHead < pendingDataChunks.length) {
@@ -1970,8 +1998,9 @@
   function handleTerminalScroll() {
     if (!scrollContainer) return;
     const newScrollTop = scrollContainer.scrollTop;
+    // A programmatic scroll already painted at this position.
+    if (newScrollTop === viewportTop && autoStickToBottom && newScrollTop === bottomScrollTop) return;
     const scrolledUp = newScrollTop < viewportTop;
-
 
     if (scrolledUp) {
       // 위로 스크롤 — 사용자가 위로 올렸으면 stickToBottom 해제
@@ -2022,7 +2051,7 @@
         metaKey: modifiers?.metaKey,
         repeat: lines,
       }),
-      true,
+      "pointer",
     );
   }
 
@@ -2392,11 +2421,12 @@
     hostKeyPromptResolver = null;
   }
 
-  function sendSessionData(bytes: Uint8Array, silent = false) {
+  function sendSessionData(bytes: Uint8Array, source: "input" | "pointer" | "response" = "input") {
+    if (source !== "response") textPacer?.input(performance.now());
     const targetSessionId = sessionId;
     if (!targetSessionId) return;
     const generation = connectionGeneration;
-    const onWriteError = silent
+    const onWriteError = source === "pointer"
       ? () => {}
       : (error: unknown) => {
           if (isConnectionAttemptActive(generation, targetSessionId)) handleWriteError(error);
@@ -3163,6 +3193,9 @@
     });
     measureFont();
     calculateSize();
+    // A different font can keep the same grid size. Cursor blinks no longer
+    // repaint the text, so refresh idle panes even when resize did nothing.
+    requestRedraw();
   });
 
   // 설정 변경 감지 — 테마
@@ -3184,6 +3217,7 @@
   });
 
   function handleScreenPointerDown(e: PointerEvent) {
+    textPacer?.input(performance.now());
     if (pendingTerminalPathLookup) invalidateTerminalPathLookup();
     if (statusMessage) return;
 
@@ -3745,6 +3779,7 @@
 
   // Composition handlers for Korean/CJK input
   function handleCompositionStart() {
+    textPacer?.input(performance.now());
     // A new composition is an observable boundary if the previous one ended
     // without compositionend; elapsed time alone must not send marked text.
     if (isAndroidTarget && androidRejectingMiddleComposition) finishRejectedAndroidComposition();
@@ -4896,7 +4931,7 @@
     }
 
     const data = automaticResponseBuffer.drain();
-    if (data.length > 0) sendSessionData(encoder.encode(data));
+    if (data.length > 0) sendSessionData(encoder.encode(data), "response");
   }
 
   function enqueueAutomaticResponse(data: string) {
@@ -4912,6 +4947,7 @@
   }
 
   function queueWrite(data: string) {
+    textPacer?.input(performance.now());
     const queuedSessionId = sessionId;
     if (!queuedSessionId || data.length === 0) return;
     pendingWrite += data;
