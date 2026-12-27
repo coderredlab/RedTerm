@@ -1,5 +1,8 @@
+import type { GpuState } from '../stores/gpu-status';
+import { GpuFrameVerificationError } from './gpu-errors';
+import type { WgpuSurface } from './wgpu-surface';
 import { drawPowerline } from './powerline';
-import type { Cell, TerminalImage, TextStyle } from './ansi-parser';
+import type { Cell, DirtyRows, TerminalImage, TextStyle } from './ansi-parser';
 
 export interface CanvasRendererConfig {
   fontSize: number;
@@ -10,6 +13,7 @@ export interface CanvasRendererConfig {
   cursorColor: string;
   horizontalPadding: number;
   onImageLoad?: () => void;
+  onGpuState?: (state: GpuState | null) => void;
 }
 
 const DEFAULT_CONFIG: CanvasRendererConfig = {
@@ -52,21 +56,47 @@ type TextViewport = {
 
 // Plain cells are replaced by the parser, and styles are frozen and interned.
 // Compare the painted contents, not hyperlink metadata or row array identity.
-function sameTextRow(previous: Cell[], current: Cell[]): boolean {
-  if (previous.length !== current.length) return false;
-  for (let i = 0; i < current.length; i++) {
-    const a = previous[i];
-    const b = current[i];
-    if (a !== b && (a.char !== b.char || a.style !== b.style ||
-        !!a.imagePlaceholder !== !!b.imagePlaceholder)) return false;
+function sameTextCell(a: Cell, b: Cell): boolean {
+  return a === b || (a.char === b.char && a.style === b.style &&
+    !!a.imagePlaceholder === !!b.imagePlaceholder);
+}
+
+// WebKit can round partial coverage differently when a clip cuts through a
+// fractional underline or strike. Check both sides, including a wide lead.
+function decorationAtEdge(cells: Cell[], edge: number): boolean {
+  for (let col = Math.max(0, edge - 2); col <= edge && col < cells.length; col++) {
+    const style = cells[col].style;
+    if (style.underline || style.strikethrough) return true;
   }
-  return true;
+  return false;
+}
+
+const REPLAY_ROWS = 2;
+const DAMAGE_COLUMNS = 2;
+const REPLAY_COLUMNS = 3;
+// Keep small savings in a single clip to avoid extra canvas state changes.
+const MIN_SPLIT_SAVINGS = 12;
+
+// Estimate the cells visited by both paint loops, including glyph overhang.
+// Ignore viewport clipping and any expansion for text decorations here.
+function bandCells(rows: number, columns: number): number {
+  return (rows + 2 * REPLAY_ROWS) * (columns + 2 * (DAMAGE_COLUMNS + REPLAY_COLUMNS));
 }
 
 export class CanvasRenderer {
+  private gpu?: WgpuSurface;
+  private gpuGeneration = 0;
+  private gpuStarting = false;
+  private gpuEnabled = false;
+  private gpuFailed = false;
+  private gpuRequest?: AbortController;
+  private gpuRetryTimer?: number;
+  private gpuRetried = false;
   private canvas: HTMLCanvasElement;
   private visibleCtx: CanvasRenderingContext2D;
-  /** 오프스크린 버퍼 — 모든 draw 호출은 여기에, endDraw에서 visible canvas로 복사 (더블 버퍼링) */
+  // Direct rendering reuses the offscreen canvas for just the pixels under
+  // the cursor. Other backends retain the full double buffer.
+  private readonly cursorBackup?: CanvasRenderingContext2D;
   private offscreen: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private config: CanvasRendererConfig;
@@ -93,7 +123,7 @@ export class CanvasRenderer {
   private cols = 0;
   private rows = 0;
 
-  constructor(canvas: HTMLCanvasElement, config?: Partial<CanvasRendererConfig>) {
+  constructor(canvas: HTMLCanvasElement, config?: Partial<CanvasRendererConfig>, direct = false) {
     this.canvas = canvas;
     this.config = { ...DEFAULT_CONFIG, ...config };
     const visibleCtx = canvas.getContext('2d', { alpha: false });
@@ -102,10 +132,143 @@ export class CanvasRenderer {
     this.offscreen = document.createElement('canvas');
     const offCtx = this.offscreen.getContext('2d', { alpha: false });
     if (!offCtx) throw new Error('Failed to get offscreen 2d context');
-    this.ctx = offCtx;
+    this.ctx = direct ? visibleCtx : offCtx;
+    if (direct) this.cursorBackup = offCtx;
     this.dpr = window.devicePixelRatio || 1;
   }
+
+  setGpuEnabled(enabled: boolean) {
+    if (this.gpuEnabled === enabled) return;
+    this.gpuEnabled = enabled;
+    if (enabled) {
+      this.gpuFailed = this.gpuRetried = false;
+      void this.startGpu();
+    } else {
+      // Cancel in-flight initialization as well as a visible GPU layer.
+      // A retained bitmap might only contain the background of a patch.
+      this.releaseGpu();
+      this.textViewport = null;
+      this.cursor = null;
+      this.nextCursor = null;
+      if (!this.suspended) this.config.onImageLoad?.();
+    }
+  }
+
+  retryGpu() {
+    if (!this.gpuEnabled || this.suspended || !this.gpuFailed) return;
+    this.gpuFailed = false;
+    this.gpuRetried = false;
+    void this.startGpu();
+  }
+
+  private releaseGpu() {
+    this.gpuGeneration++;
+    this.gpuRequest?.abort();
+    this.gpuRequest = undefined;
+    if (this.gpuRetryTimer !== undefined) window.clearTimeout(this.gpuRetryTimer);
+    this.gpuRetryTimer = undefined;
+    this.gpuStarting = false;
+    this.config.onGpuState?.(null);
+    const gpu = this.gpu;
+    this.gpu = undefined;
+    gpu?.destroy();
+  }
+
+  private failGpu(error: unknown, lost = false) {
+    // A driver can return a bad first frame even after creating a context.
+    // Share one retry with runtime loss. Missing adapters never retry.
+    const transient = (lost && !!this.gpu) || error instanceof GpuFrameVerificationError;
+    const recover = transient && !this.gpuRetried;
+    this.releaseGpu();
+    this.gpuFailed = !recover;
+    this.textViewport = null;
+    this.cursor = null;
+    this.nextCursor = null;
+    if (recover) {
+      this.gpuRetried = true;
+      this.config.onGpuState?.('recovering');
+      this.gpuRetryTimer = window.setTimeout(() => {
+        this.gpuRetryTimer = undefined;
+        void this.startGpu();
+      }, 1500);
+    } else {
+      this.config.onGpuState?.('fallback');
+    }
+    console.warn('[Terminal] wgpu unavailable, using Canvas', error);
+    this.config.onImageLoad?.();
+  }
+
+  private async startGpu() {
+    // Guard the import itself so Canvas-only builds omit generated Wasm assets.
+    if (import.meta.env.VITE_REDTERM_WGPU !== '1' || !this.gpuEnabled || this.suspended) return;
+    if (this.gpu || this.gpuStarting || this.gpuRetryTimer !== undefined || !this.savedWidth || !this.savedHeight) return;
+    if (this.gpuFailed) {
+      this.config.onGpuState?.('fallback');
+      return;
+    }
+    const generation = ++this.gpuGeneration;
+    const request = new AbortController();
+    this.gpuRequest = request;
+    this.gpuStarting = true;
+    this.config.onGpuState?.('starting');
+    try {
+      const { openGpu } = await import('./wgpu-surface');
+      if (generation !== this.gpuGeneration) return;
+      const gpu = await openGpu(this.canvas, {
+        background: style => this.rgb(this.resolveBg(style)),
+        paint: (ctx, cell) => this.drawRowText(0, [cell], 0, 1, ctx, 0),
+        lost: () => {
+          if (generation === this.gpuGeneration) this.failGpu('Graphics context lost', true);
+        },
+      }, request.signal);
+      if (generation !== this.gpuGeneration) {
+        gpu.destroy();
+        return;
+      }
+      this.gpu = gpu;
+      this.gpuRequest = undefined;
+      this.gpuStarting = false;
+      this.config.onGpuState?.(gpu.backend);
+      this.config.onImageLoad?.();
+    } catch (error) {
+      if (generation === this.gpuGeneration) this.failGpu(error);
+    }
+  }
+
+  private rgb(color: string) {
+    const c = this.parseColor(color);
+    if (!c) throw Error('Unsupported terminal color');
+    return c.r << 16 | c.g << 8 | c.b;
+  }
+
+  get gpuReady() { return !!this.gpu; }
+  get largeGpuFrame() { return (this.gpu?.presentedPixels ?? 0) >= 2 * 1024 * 1024; }
+
+  drawGpuFrame(buffer: Cell[][], start: number, end: number, offset: number,
+               scrollback: number, dirty: DirtyRows | 'all', cursor: { col: number; row: number } | null) {
+    if (!this.gpu || this.suspended) return false;
+    this.frameOffset = offset;
+    try {
+      const drawn = this.gpu.paint(buffer, start, end, scrollback, dirty, offset, {
+        width: this.charWidth, height: this.charHeight, dpr: this.dpr,
+        padding: this.config.horizontalPadding, background: this.rgb(this.config.defaultBg),
+        cursor: this.rgb(this.config.cursorColor),
+      }, cursor ? this.cursorRect(cursor.col, cursor.row) : null);
+      if (drawn) {
+        this.textViewport = null;
+        this.cursor = null;
+        this.animatedImageSeenThisFrame = false;
+        this.updateAnimatedImageTimer();
+      }
+      return drawn;
+    } catch (error) {
+      this.failGpu(error, true);
+      return false;
+    }
+  }
+
   measureFont() {
+    this.gpu?.invalidate();
     const { fontSize, fontFamily, lineHeightMultiplier } = this.config;
 
     // 그릴 그 ctx에서 직접 잰다 — DOM과 Canvas가 서로 다른 폰트로 fallback되면
@@ -155,6 +318,7 @@ export class CanvasRenderer {
   suspend() {
     if (this.suspended) return;
     this.suspended = true;
+    this.releaseGpu();
     this.cursor = null;
     this.textViewport = null;
     this.canvas.width = 0;
@@ -173,11 +337,13 @@ export class CanvasRenderer {
   }
 
   private applyCanvasSize() {
+    this.gpu?.invalidate();
+    void this.startGpu();
     this.canvas.width = this.savedWidth;
     this.canvas.height = this.savedHeight;
 
-    this.offscreen.width = this.savedWidth;
-    this.offscreen.height = this.savedHeight;
+    this.offscreen.width = this.cursorBackup ? 0 : this.savedWidth;
+    this.offscreen.height = this.cursorBackup ? 0 : this.savedHeight;
     this.cursor = null;
     this.textViewport = null;
 
@@ -190,10 +356,12 @@ export class CanvasRenderer {
   /** 런타임에 config 업데이트 (폰트 크기, 색상 등). 호출 후 measureFont()→resize() 필요. */
   updateConfig(newConfig: Partial<CanvasRendererConfig>) {
     this.textViewport = null;
+    this.gpu?.invalidate();
     this.config = { ...this.config, ...newConfig };
   }
 
   clear() {
+    this.gpu?.hide();
     this.cursor = null;
     this.textViewport = null;
     const w = this.canvas.width / this.dpr;
@@ -208,6 +376,9 @@ export class CanvasRenderer {
   beginDraw(scrollFracY: number) {
     // 수축된 0×0 캔버스에는 그릴 내용이 없다. endDraw도 같은 조건으로 스킵한다.
     if (this.suspended) return;
+    // Restore before repainting a band, including when the old cursor is
+    // outside the band and the new frame hides or moves it.
+    if (this.cursorBackup && this.cursor) this.presentCursor(null);
     this.nextCursor = null;
     this.frameOffset = scrollFracY;
     this.cursorOnly = false;
@@ -224,7 +395,7 @@ export class CanvasRenderer {
       return;
     }
     this.ctx.restore();
-    this.visibleCtx.drawImage(this.offscreen, 0, 0);
+    if (!this.cursorBackup) this.visibleCtx.drawImage(this.offscreen, 0, 0);
     this.cursor = null;
     this.presentCursor(this.nextCursor);
     this.updateAnimatedImageTimer();
@@ -235,7 +406,8 @@ export class CanvasRenderer {
     this.drawRowText(screenY, cells);
   }
 
-  private drawRowBackground(screenY: number, cells: Cell[], clearDefaultBackground = false) {
+  private drawRowBackground(screenY: number, cells: Cell[], clearDefaultBackground = false,
+                            fromCol = 0, toCol = cells.length) {
     const { horizontalPadding, defaultBg } = this.config;
     const y = screenY * this.charHeight;
     // Match the device-pixel edges of Powerline separators without overlapping the next row.
@@ -254,7 +426,8 @@ export class CanvasRenderer {
     let runBg = '';
     let runX = 0;
     let runW = 0;
-    for (let col = 0; col < cells.length; col++) {
+    const end = Math.min(toCol, cells.length);
+    for (let col = fromCol; col < end; col++) {
       const bg = this.resolveBg(cells[col].style);
       const x = horizontalPadding + col * this.charWidth;
       if (bg !== defaultBg) {
@@ -281,14 +454,16 @@ export class CanvasRenderer {
     }
   }
 
-  private drawRowText(screenY: number, cells: Cell[]) {
-    const { horizontalPadding, fontSize, fontFamily } = this.config;
+  private drawRowText(screenY: number, cells: Cell[], fromCol = 0, toCol = cells.length,
+                      ctx = this.ctx, horizontalPadding = this.config.horizontalPadding) {
+    const { fontSize, fontFamily } = this.config;
     const y = screenY * this.charHeight;
     const baseFont = fontSize + 'px ' + fontFamily;
     let currentFont = '';
-    this.ctx.textAlign = 'center';
+    ctx.textAlign = 'center';
 
-    for (let col = 0; col < cells.length; col++) {
+    const end = Math.min(toCol, cells.length);
+    for (let col = fromCol; col < end; col++) {
       const cell = cells[col];
       const sizing = cell.textSizing;
       if (cell.char === '' || (sizing && (sizing.row !== 0 || sizing.col !== 0))) continue;
@@ -314,35 +489,35 @@ export class CanvasRenderer {
         : y;
       const targetFontSize = sizing ? fontSize * sizing.scale * fraction : fontSize;
       if (cell.char !== ' ' && !style.hidden && !cell.imagePlaceholder && targetFontSize > 0) {
-        this.ctx.fillStyle = this.resolveFg(style);
-        if (!drawPowerline(this.ctx, cell.char, renderX, renderY, renderWidth, renderHeight)) {
+        ctx.fillStyle = this.resolveFg(style);
+        if (!drawPowerline(ctx, cell.char, renderX, renderY, renderWidth, renderHeight)) {
           const fontPrefix = this.getFontPrefix(style);
           const sizedFont = sizing ? targetFontSize + 'px ' + fontFamily : baseFont;
           const targetFont = fontPrefix ? fontPrefix + sizedFont : sizedFont;
           if (targetFont !== currentFont) {
-            this.ctx.font = targetFont;
+            ctx.font = targetFont;
             currentFont = targetFont;
           }
           const textX = renderX + renderWidth / 2;
           const textY = renderY + (renderHeight - targetFontSize) / 2;
-          if (sizing) this.ctx.fillText(cell.char, textX, textY, renderWidth);
-          else this.ctx.fillText(cell.char, textX, textY);
+          if (sizing) ctx.fillText(cell.char, textX, textY, renderWidth);
+          else ctx.fillText(cell.char, textX, textY);
         }
       }
       if (style.underline && !cell.imagePlaceholder) {
-        this.ctx.fillStyle = this.resolveFg(style);
+        ctx.fillStyle = this.resolveFg(style);
         // Keep the underline inside the same physical edge as the background.
-        const { d, f } = this.ctx.getTransform();
+        const { d, f } = ctx.getTransform();
         const bottom = Math.round((y + cellHeight) * d + f);
         const thickness = Math.max(1, Math.round(d));
-        this.ctx.fillRect(x, (bottom - thickness - f) / d, cellWidth, thickness / d);
+        ctx.fillRect(x, (bottom - thickness - f) / d, cellWidth, thickness / d);
       }
       if (style.strikethrough && !cell.imagePlaceholder) {
-        this.ctx.fillStyle = this.resolveFg(style);
-        this.ctx.fillRect(x, y + cellHeight / 2, cellWidth, 1);
+        ctx.fillStyle = this.resolveFg(style);
+        ctx.fillRect(x, y + cellHeight / 2, cellWidth, 1);
       }
     }
-    this.ctx.textAlign = 'start';
+    ctx.textAlign = 'start';
   }
 
   private cursorRect(col: number, row: number, cell?: Cell): CursorRect {
@@ -362,26 +537,46 @@ export class CanvasRenderer {
     this.nextCursor = this.cursorRect(col, row, cell);
   }
 
-  // The backing canvas never contains the cursor. Restore only its previous
-  // device pixels, including partially covered pixels at fractional scales.
-  private presentCursor(next: CursorRect | null) {
-    const old = this.cursor;
-    if (old) {
-      if (next && old.x === next.x && old.y === next.y &&
-          old.width === next.width && old.height === next.height) return;
-      const x = Math.max(0, Math.floor(old.x));
-      const y = Math.max(0, Math.floor(old.y));
-      const w = Math.min(this.canvas.width, Math.ceil(old.x + old.width)) - x;
-      const h = Math.min(this.canvas.height, Math.ceil(old.y + old.height)) - y;
-      if (w > 0 && h > 0) this.visibleCtx.drawImage(this.offscreen, x, y, w, h, x, y, w, h);
+  // Round outwards in device pixels to include partially covered edges.
+  private copyCursorPixels(rect: CursorRect, save: boolean) {
+    const x = Math.max(0, Math.floor(rect.x));
+    const y = Math.max(0, Math.floor(rect.y));
+    const w = Math.min(this.canvas.width, Math.ceil(rect.x + rect.width)) - x;
+    const h = Math.min(this.canvas.height, Math.ceil(rect.y + rect.height)) - y;
+    if (w <= 0 || h <= 0) return;
+    if (save && this.cursorBackup) {
+      if (this.offscreen.width < w) this.offscreen.width = w;
+      if (this.offscreen.height < h) this.offscreen.height = h;
+      this.cursorBackup.drawImage(this.canvas, x, y, w, h, 0, 0, w, h);
+    } else {
+      this.visibleCtx.drawImage(this.offscreen, this.cursorBackup ? 0 : x,
+        this.cursorBackup ? 0 : y, w, h, x, y, w, h);
     }
+  }
+
+  private presentCursor(next: CursorRect | null) {
+    if (this.gpu?.active) {
+      try { this.gpu.blink(next); }
+      catch (error) { this.failGpu(error, true); }
+      return;
+    }
+    const old = this.cursor;
+    if (old === next || (old && next && old.x === next.x && old.y === next.y &&
+        old.width === next.width && old.height === next.height)) return;
+    if (this.cursorBackup) {
+      this.visibleCtx.save();
+      this.visibleCtx.resetTransform();
+    }
+    if (old) this.copyCursorPixels(old, false);
     this.cursor = next;
     if (next) {
+      if (this.cursorBackup) this.copyCursorPixels(next, true);
       this.visibleCtx.fillStyle = this.config.cursorColor;
       this.visibleCtx.globalAlpha = 0.95;
       this.visibleCtx.fillRect(next.x, next.y, next.width, next.height);
       this.visibleCtx.globalAlpha = 1;
     }
+    if (this.cursorBackup) this.visibleCtx.restore();
   }
 
   blinkCursor(visible: boolean, col: number, row: number, cell?: Cell) {
@@ -599,20 +794,26 @@ export class CanvasRenderer {
   }
 
   hasTextFrame(): boolean {
-    return this.textViewport !== null;
+    return !!this.gpu?.active || this.textViewport !== null;
   }
 
   isPlainText(buffer: Cell[][], start: number, end: number, scrollback: number,
-              dirty: Set<number> | 'all'): boolean {
+              dirty: DirtyRows | 'all'): boolean {
     // OSC 66 cells can overlap from six preceding rows. Unchanged rows of a
     // retained text viewport have already passed this check.
-    const view = this.textViewport;
+    const view = this.gpu?.view ?? this.textViewport;
     const from = Math.max(0, start - 6);
     if (view && view.start === start && view.end === end &&
         view.scrollback === scrollback && dirty !== 'all') {
       for (const index of dirty) {
         const row = index + scrollback;
-        if (row >= from && row < end && buffer[row].some(cell => cell.textSizing)) return false;
+        if (row < from || row >= end) continue;
+        const cells = buffer[row];
+        const span = dirty.columns?.[index];
+        const limit = span?.end ?? cells.length;
+        for (let col = span?.start ?? 0; col < limit; col++) {
+          if (cells[col].textSizing) return false;
+        }
       }
     } else {
       for (let row = from; row < end; row++) {
@@ -625,7 +826,7 @@ export class CanvasRenderer {
   // Reuse only plain text frames. A full clear (scroll, resize, selection,
   // images or a font change) invalidates the retained viewport.
   drawTextFrame(buffer: Cell[][], start: number, end: number, offset: number,
-                scrollback: number, dirty: Set<number> | 'all') {
+                scrollback: number, dirty: DirtyRows | 'all') {
     const previous = this.textViewport;
     // Descenders can enter the top of the viewport. Once scrollback is full,
     // its last row can change while every visible cell remains the same.
@@ -647,52 +848,97 @@ export class CanvasRenderer {
     // Walk in screen order even if the TUI updated the footer before the header.
     let first = -1;
     let last = -1;
+    let left = Infinity;
+    let right = 0;
     for (let row = retainedStart; row < end; row++) {
       if (dirty !== 'all' && !dirty.has(row - scrollback)) continue;
       const index = row - retainedStart;
-      if (sameTextRow(previous.rows[index], buffer[row])) continue;
-      previous.rows[index] = buffer[row].slice();
+      const before = previous.rows[index];
+      const cells = buffer[row];
+      let lo = 0;
+      let hi = cells.length;
+      if (before.length === hi) {
+        const span = dirty !== 'all' && dirty.columns?.[row - scrollback];
+        if (span) {
+          lo = span.start;
+          hi = span.end;
+        }
+        while (lo < hi && sameTextCell(before[lo], cells[lo])) lo++;
+        if (lo === hi) continue;
+        while (hi > lo + 1 && sameTextCell(before[hi - 1], cells[hi - 1])) hi--;
+        for (let col = lo; col < hi; col++) before[col] = cells[col];
+      } else {
+        // Clear the previous line's tail even when the new row is shorter.
+        previous.rows[index] = cells.slice();
+        hi = Infinity;
+      }
       if (first < 0) {
         this.beginDraw(offset);
         first = row;
-      } else if (row > last + 3) {
-        // Disjoint bands, including one row of glyph overhang on each side.
-        this.drawTextBand(buffer, previous, first, last);
+      } else if (row > last + 3 ||
+          bandCells(row - first + 1, Math.max(right, hi) - Math.min(left, lo)) >
+          bandCells(last - first + 1, right - left) + bandCells(1, hi - lo) + MIN_SPLIT_SAVINGS) {
+        // Nearby rows can change at opposite ends of the screen. Avoid
+        // repainting all the text between them just to use one rectangle.
+        this.drawTextBand(buffer, previous, first, last, left, right);
         first = row;
+        left = Infinity;
+        right = 0;
       }
       last = row;
+      left = Math.min(left, lo);
+      right = Math.max(right, hi);
     }
     if (first < 0) {
       this.cursorOnly = true;
       this.nextCursor = null;
       return;
     }
-    this.drawTextBand(buffer, previous, first, last);
+    this.drawTextBand(buffer, previous, first, last, left, right);
   }
 
-  private drawTextBand(buffer: Cell[][], view: TextViewport, first: number, last: number) {
+  private drawTextBand(buffer: Cell[][], view: TextViewport, first: number, last: number,
+                       left: number, right: number) {
     const { start, end, offset } = view;
     // Clip at the same physical edges as the neighboring cell backgrounds.
     // Replay an extra row on either side to include glyph overhang.
     const top = Math.round(((first - start - 1) * this.charHeight - offset) * this.dpr);
     const bottom = Math.round(((last - start + 2) * this.charHeight - offset) * this.dpr);
+    // A wide glyph can occupy the next cell and spill into one more. Include
+    // that space in the damage, then replay neighbors that can reach the clip.
+    const from = Math.max(0, first - REPLAY_ROWS);
+    const to = Math.min(end, last + 1 + REPLAY_ROWS);
+    let clipLeft = left - DAMAGE_COLUMNS;
+    let clipRight = right + DAMAGE_COLUMNS;
+    for (let row = from; row < to; row++) {
+      if (clipLeft > 0 && decorationAtEdge(buffer[row], clipLeft)) clipLeft = 0;
+      if (clipRight < this.cols && decorationAtEdge(buffer[row], clipRight)) clipRight = this.cols;
+    }
+    const { horizontalPadding } = this.config;
+    const x = clipLeft <= 0 ? 0 : Math.round((horizontalPadding + clipLeft * this.charWidth) * this.dpr);
+    const xEnd = clipRight >= this.cols ? this.canvas.width
+      : Math.round((horizontalPadding + clipRight * this.charWidth) * this.dpr);
+    const fromCol = Math.max(0, clipLeft - REPLAY_COLUMNS);
+    const toCol = clipRight + REPLAY_COLUMNS;
     this.ctx.save();
     this.ctx.resetTransform();
     this.ctx.beginPath();
-    this.ctx.rect(0, top, this.canvas.width, bottom - top);
+    this.ctx.rect(x, top, xEnd - x, bottom - top);
     this.ctx.clip();
     this.ctx.fillStyle = this.config.defaultBg;
-    this.ctx.fillRect(0, top, this.canvas.width, bottom - top);
+    this.ctx.fillRect(x, top, xEnd - x, bottom - top);
     // Use the same transform operations as beginDraw. Pre-multiplying a
     // fractional offset in JS can round a half-pixel edge to the other row.
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.ctx.translate(0, -offset);
-    const from = Math.max(start, first - 2);
-    const to = Math.min(end, last + 3);
-    for (let row = from; row < to; row++) this.drawRowBackground(row - start, buffer[row]);
+    for (let row = Math.max(start, from); row < to; row++) {
+      this.drawRowBackground(row - start, buffer[row], false, fromCol, toCol);
+    }
     // The row above the viewport can still contribute descenders. Match
     // drawVisibleRowText when a changed band reaches the top of the canvas.
-    for (let row = Math.max(0, first - 2); row < to; row++) this.drawRowText(row - start, buffer[row]);
+    for (let row = from; row < to; row++) {
+      this.drawRowText(row - start, buffer[row], fromCol, toCol);
+    }
     this.ctx.restore();
   }
 
@@ -822,6 +1068,8 @@ export class CanvasRenderer {
   }
 
   destroy() {
+    this.gpuEnabled = false;
+    this.releaseGpu();
     this.resetImageCache();
     this.colorCache.clear();
     this.wideCharCache.clear();

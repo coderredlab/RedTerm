@@ -316,9 +316,10 @@ function visiblePathDivider(cell: Cell | undefined): boolean {
 function paneDividerAt(row: Cell[] | undefined, col: number): boolean {
   if (!row) return false;
   const cell = row[col];
-  return visiblePathDivider(cell) || (cell?.char === "▐" && col === row.length - 1 && col > 0 &&
-    literalPathSpace(row[col - 1]) && !cell.style.hidden && !cell.hyperlink && !cell.textSizing &&
-    !cell.imagePlaceholder && !hasReflowOutgoingContent(row) && !hasReflowIncomingContent(row));
+  if (cell?.char !== "▐") return visiblePathDivider(cell);
+  return col === row.length - 1 && col > 0 && literalPathSpace(row[col - 1]) &&
+    !cell.style.hidden && !cell.hyperlink && !cell.textSizing && !cell.imagePlaceholder &&
+    !hasReflowOutgoingContent(row) && !hasReflowIncomingContent(row);
 }
 
 // Block graphics can reach the right edge too. A thumb must connect to
@@ -342,7 +343,15 @@ const heightClippedDividers = new WeakSet<Cell>();
 /** Use the same three-row pane boundary for matching and partial mutation guards. */
 export function isTerminalPathDividerColumn(buffer: Cell[][], row: number, col: number): boolean {
   const cell = buffer[row]?.[col];
-  if (!cell || !paneDividerAt(buffer[row], col)) return false;
+  if (!cell || cell.char.length !== 1) return false;
+  // Pane scans visit mostly ordinary text. Keep the common rejection small
+  // enough to inline. All dividers and the Herdr thumb fall within │ … ▕.
+  const cp = cell.char.charCodeAt(0);
+  return cp >= 0x2502 && cp <= 0x2595 && confirmPathDivider(buffer, row, col, cell);
+}
+
+function confirmPathDivider(buffer: Cell[][], row: number, col: number, cell: Cell): boolean {
+  if (!paneDividerAt(buffer[row], col)) return false;
   // In a one/two-row viewport, shrinking may have removed the three-row
   // witness while retaining this exact, still-unrepainted divider.
   if (buffer.length < 3) return heightClippedDividers.has(cell);
@@ -350,6 +359,10 @@ export function isTerminalPathDividerColumn(buffer: Cell[][], row: number, col: 
   // A scrollbar may start below a title ending in a literal box glyph. Only a
   // separated rail cell can borrow a thumb as its additional wall witness.
   const rail = col === buffer[row].length - 1 && col > 0 && literalPathSpace(buffer[row][col - 1]);
+  // A thumb immediately next to this proven track (or connected thumb)
+  // reaches the same track. For long histories keep the per-row distance cap.
+  if (rail && (cell.char === "▕" || cell.char === "▐") && buffer.length <= PATH_EDGE_BUDGET + 1 &&
+      paneDividerAt(buffer[row - 1], col) && paneDividerAt(buffer[row + 1], col)) return true;
   const above = paneDividerWitness(buffer, row - 1, col, rail), below = paneDividerWitness(buffer, row + 1, col, rail);
   return (above && (below || paneDividerWitness(buffer, row - 2, col, rail))) ||
     (below && paneDividerWitness(buffer, row + 2, col, rail));
@@ -553,11 +566,14 @@ function separatePlainWebEdge(rows: Cell[][], y: number, left: number, right: nu
   return WEB_SCHEME.test(prefix) && paneSchemeOwner(prefix, "") === "separate";
 }
 
-function pathEdge(rows: Cell[][], y: number, left: number, right: number, plainUrl: boolean): PathEdge | null {
+function pathEdge(
+  rows: Cell[][], y: number, left: number, right: number, plainUrl: boolean, knownPaneRow?: number,
+): PathEdge | null {
   if (right <= left) return null;
   const before = rows[y], after = rows[y + 1];
   let beforeLeft = left, afterLeft = left;
-  let beforeRight = nextPathWall(rows, y, left, right), afterRight = nextPathWall(rows, y + 1, left, right);
+  let beforeRight = knownPaneRow === y ? right : nextPathWall(rows, y, left, right);
+  let afterRight = knownPaneRow === y + 1 ? right : nextPathWall(rows, y + 1, left, right);
   const split = beforeRight < right || afterRight < right;
   if (!split) {
     const bounded = left > 0 || right < before.length || right < after.length;
@@ -593,7 +609,7 @@ function pathEdge(rows: Cell[][], y: number, left: number, right: number, plainU
 
 function adjacentPathEdge(
   rows: Cell[][], origin: number, step: number, left: number, right: number, budget: { left: number },
-  plainUrl: boolean,
+  plainUrl: boolean, pane?: PrintedPane,
 ): PathEdge | null {
   const neighbor = origin + step, y = Math.min(origin, neighbor);
   const before = rows[y], after = rows[y + 1];
@@ -613,7 +629,10 @@ function adjacentPathEdge(
     right++;
   }
   budget.left -= right - left;
-  return pathEdge(rows, y, left, right, plainUrl);
+  // The printable run has already scanned the current pane for dividers.
+  // A wider neighbor can expose another wall, so only reuse contained bounds.
+  const known = pane && left >= pane.start && right <= pane.end ? origin : undefined;
+  return pathEdge(rows, y, left, right, plainUrl, known);
 }
 
 function extendEdgeInk(
@@ -936,10 +955,14 @@ function markFencedRowDamage(rows: Cell[][], y: number, from: number, to: number
 
 // Claim an old token once, even if the redraw starts with identical ink.
 // Return the next potentially affected token in this run, not the next cell.
+// Shared by the path and URL checks for one cell replacement only.
+interface PrintedPane { start: number; end: number; noHead?: boolean; noTail?: boolean }
+
 function guardPrintedPathPane(
-  rows: Cell[][], y: number, start: number, end: number, changed: boolean, runStart: number, col: number,
+  rows: Cell[][], y: number, pane: PrintedPane, changed: boolean, runStart: number, col: number,
   table: typeof rowPathAncestry, refreshing?: PathAncestry, paint?: SynchronizedPaint,
 ) {
+  const { start, end } = pane;
   if (end <= start || end - start > PATH_EDGE_BUDGET) return end;
   const plainUrl = table === rowUrlAncestry;
   const wall = col < start || col >= end;
@@ -947,9 +970,18 @@ function guardPrintedPathPane(
   const box = paint?.box;
   let ink: PathInk[] | undefined, next = end;
   for (let step = -1; step <= 1; step += 2) {
+    // URLs have stricter separators and continuation rules. A missing
+    // path edge also excludes a URL edge, but a hit needs its own tokens.
+    if (step < 0 ? pane.noHead : pane.noTail) continue;
     const budget = { left: PATH_EDGE_BUDGET };
-    const edge = adjacentPathEdge(rows, y, step, start, end, budget, plainUrl);
-    if (!edge) continue;
+    const edge = adjacentPathEdge(rows, y, step, start, end, budget, plainUrl, pane);
+    if (!edge) {
+      if (!plainUrl) {
+        if (step < 0) pane.noHead = true;
+        else pane.noTail = true;
+      }
+      continue;
+    }
     const local = step > 0 ? edge.before : edge.after;
     let hit = false;
     for (const token of local) {
@@ -1595,6 +1627,11 @@ const DEFAULT_OSC_COLORS: TerminalOscColors = {
   cursor: '#ff6b6b',
 };
 
+// Spans are [start, end) in screen columns and valid only for rows in the
+// set, until clearDirtyRows(). Plain sets still mean whole-row updates.
+type ColumnSpan = { start: number; end: number };
+export type DirtyRows = Set<number> & { readonly columns?: readonly ColumnSpan[] };
+
 export class AnsiParser {
   private buffer: Cell[][];
   private inspectedPrintRow: Cell[] | null = null;
@@ -1613,7 +1650,7 @@ export class AnsiParser {
   private fullBufferCache: Cell[][] = [];
   private fullBufferDirty = true;
   private textSizingByteLengths = new WeakMap<Cell, number>();
-  private dirtyRows = new Set<number>();
+  private dirtyRows = Object.assign(new Set<number>(), { columns: [] as ColumnSpan[] });
   private allDirty = true; // 초기 상태 / resize 시 전체 다시 그리기
   private maxScrollback = 1000;
   private cursorX = 0;
@@ -1754,9 +1791,20 @@ export class AnsiParser {
     this.kittyVirtualOriginsDirty = true;
   }
 
-  // buffer 내부 인덱스(cursorY)로 dirty 마킹
-  private markRowDirty(bufferY: number) {
-    this.dirtyRows.add(bufferY);
+  // Keep one reusable span per screen row. A row's first write after
+  // clearing the set replaces its old bounds, even after a full redraw.
+  private markRowDirty(bufferY: number, start = 0, end = this.cols) {
+    if (this.allDirty || start >= end) return;
+    const rows = this.dirtyRows;
+    const span = rows.columns[bufferY] ??= { start, end };
+    if (rows.has(bufferY)) {
+      if (start < span.start) span.start = start;
+      if (end > span.end) span.end = end;
+    } else {
+      rows.add(bufferY);
+      span.start = start;
+      span.end = end;
+    }
   }
 
   private markAllRowsDirty() {
@@ -2233,6 +2281,17 @@ export class AnsiParser {
         offset++;
         continue;
       }
+      // Printable characters cannot change SGR or palette state. Look up the
+      // frozen style once per run, stopping before any control or escape.
+      if (this.parseState === 'normal') {
+        const style = this.getInternedStyle(this.style);
+        do {
+          const width = data.codePointAt(offset)! > 0xffff ? 2 : 1;
+          this.putChar(width === 1 ? data[offset] : data.slice(offset, offset + width), style);
+          offset += width;
+        } while (offset < data.length && data.charCodeAt(offset) >= 0x20);
+        continue;
+      }
       if (this.parseState === 'apc' || this.parseState === 'apcDiscard') {
         APC_BOUNDARY.lastIndex = offset;
         const boundary = APC_BOUNDARY.exec(data)?.index ?? data.length;
@@ -2274,8 +2333,6 @@ export class AnsiParser {
           this.cursorX = Math.min(this.cols - 1, (Math.floor(this.cursorX / 8) + 1) * 8);
         } else if (char === '\x07') {
           this.bellHandler?.();
-        } else if (char >= ' ') {
-          this.putChar(char);
         }
         break;
 
@@ -5172,8 +5229,9 @@ export class AnsiParser {
         break;
       case 'b': { // REP — 직전 출력 문자를 n번 반복
         const count = this.boundedCsiCount(params[0], MAX_CSI_REP_COUNT);
+        const style = this.getInternedStyle(this.style);
         for (let i = 0; i < count; i++) {
-          this.putChar(this.lastPrintedChar);
+          this.putChar(this.lastPrintedChar, style);
         }
         break;
       }
@@ -5556,13 +5614,14 @@ export class AnsiParser {
           let start = col, end = col + 1;
           while (start > 0 && col - start <= PATH_EDGE_BUDGET && !isTerminalPathDividerColumn(rows, y, start - 1)) start--;
           while (end < row.length && end - col <= PATH_EDGE_BUDGET && !isTerminalPathDividerColumn(rows, y, end)) end++;
+          const leftPane = wall ? { start, end: col } : null;
+          const pane = { start: wall ? col + 1 : start, end };
           for (const table of renderedAncestryTables) {
             const plainUrl = table === rowUrlAncestry;
             if (!(plainUrl ? inspectUrl : inspectPath)) continue;
             const refreshing = plainUrl ? url : path;
-            if (wall) guardPrintedPathPane(rows, y, start, col, changed, this.printRunStart, col, table, refreshing, paint);
-            const next = guardPrintedPathPane(rows, y, wall ? col + 1 : start, end, changed, this.printRunStart, col,
-              table, refreshing, paint);
+            if (leftPane) guardPrintedPathPane(rows, y, leftPane, changed, this.printRunStart, col, table, refreshing, paint);
+            const next = guardPrintedPathPane(rows, y, pane, changed, this.printRunStart, col, table, refreshing, paint);
             if (plainUrl) {
               this.inspectedUrlEnd = next;
               if (changed) this.changedUrlEnd = next;
@@ -5675,7 +5734,7 @@ export class AnsiParser {
     for (const col of targets.values()) this.eraseTextSizingAt(this.cursorY, col);
     row.splice(this.cursorX, 0, ...Array.from({ length: amount }, () => this.createEmptyCell()));
     row.splice(this.cols);
-    this.markRowDirty(this.cursorY);
+    this.markRowDirty(this.cursorY, this.cursorX);
     this.kittyVirtualOriginsDirty = true;
   }
 
@@ -5696,7 +5755,7 @@ export class AnsiParser {
     for (const col of targets.values()) this.eraseTextSizingAt(this.cursorY, col);
     row.splice(this.cursorX, amount);
     while (row.length < this.cols) row.push(this.createEmptyCell());
-    this.markRowDirty(this.cursorY);
+    this.markRowDirty(this.cursorY, this.cursorX);
     this.kittyVirtualOriginsDirty = true;
   }
 
@@ -5711,7 +5770,7 @@ export class AnsiParser {
       this.cursorX + amount - 1,
     );
     for (let x = this.cursorX; x < this.cursorX + amount; x++) row[x] = this.createEmptyCell();
-    this.markRowDirty(this.cursorY);
+    this.markRowDirty(this.cursorY, this.cursorX, this.cursorX + amount);
     this.kittyVirtualOriginsDirty = true;
   }
 
@@ -6241,7 +6300,7 @@ export class AnsiParser {
         ) {
           row![originCol + x] = this.createEmptyCell();
           const bufferRow = originRow + y - this.scrollback.length;
-          if (bufferRow >= 0) this.markRowDirty(bufferRow);
+          if (bufferRow >= 0) this.markRowDirty(bufferRow, originCol + x, originCol + x + 1);
         }
       }
     }
@@ -6254,9 +6313,11 @@ export class AnsiParser {
     if (!cell) return;
     if (cell.char === '' && col > 0 && isWideChar(cells[col - 1].char)) {
       cells[col - 1] = this.createEmptyCell();
+      this.markRowDirty(row, col - 1, col);
     }
     if (isWideChar(cell.char) && cells[col + 1]?.char === '') {
       cells[col + 1] = this.createEmptyCell();
+      this.markRowDirty(row, col + 1, col + 2);
     }
   }
 
@@ -6281,7 +6342,7 @@ export class AnsiParser {
         origin.textSizing.text = origin.char;
         this.textSizingByteLengths.set(origin, combinedBytes);
         const bufferOriginRow = originAbsoluteRow - this.scrollback.length;
-        if (bufferOriginRow >= 0) this.markRowDirty(bufferOriginRow);
+        if (bufferOriginRow >= 0) this.markRowDirty(bufferOriginRow, originCol, originCol + 1);
       }
     }
     return true;
@@ -6394,12 +6455,12 @@ export class AnsiParser {
           this.textSizingByteLengths.set(cell, OSC_TEXT_ENCODER.encode(text).length);
         }
       }
-      this.markRowDirty(this.cursorY + row);
+      this.markRowDirty(this.cursorY + row, originX, originX + blockWidth);
     }
     this.cursorX += blockWidth;
   }
 
-  private putChar(char: string) {
+  private putChar(char: string, style: TextStyle) {
     const diacriticIndex = kittyDiacriticIndex(char);
     if (diacriticIndex !== null && this.cursorX > 0) {
       const previousCell = this.buffer[this.cursorY][this.cursorX - 1];
@@ -6436,7 +6497,7 @@ export class AnsiParser {
           this.scrollback.length + this.cursorY,
           this.cursorX - 1,
         );
-        this.markRowDirty(this.cursorY);
+        this.markRowDirty(this.cursorY, this.cursorX - 1, this.cursorX);
         return;
       }
     }
@@ -6454,7 +6515,6 @@ export class AnsiParser {
     }
     if (!this.prepareTextSizingWrite(char, isWide ? 2 : 1)) return;
 
-    const style = this.getInternedStyle(this.style);
     const cell: Cell = char === ' ' && !this.activeHyperlink && style === this.emptyCell.style
       ? this.emptyCell
       : { char, hyperlink: this.activeHyperlink ?? undefined, style };
@@ -6504,7 +6564,7 @@ export class AnsiParser {
         this.cursorX,
       );
     }
-    this.markRowDirty(this.cursorY);
+    this.markRowDirty(this.cursorY, this.cursorX, this.cursorX + (wideTail ? 2 : 1));
     this.lastPrintedChar = char;
     this.cursorX++;
 
@@ -6617,15 +6677,18 @@ export class AnsiParser {
     if (mode === 0) {
       this.eraseTextSizingIntersecting(this.cursorY, this.cursorY, this.cursorX, this.cols - 1);
       for (let x = this.cursorX; x < this.cols; x++) row[x] = this.createEmptyCell();
+      this.markRowDirty(this.cursorY, this.cursorX);
     } else if (mode === 1) {
-      this.eraseTextSizingIntersecting(this.cursorY, this.cursorY, 0, this.cursorX);
-      for (let x = 0; x <= this.cursorX; x++) row[x] = this.createEmptyCell();
+      const end = Math.min(this.cols, this.cursorX + 1);
+      this.eraseTextSizingIntersecting(this.cursorY, this.cursorY, 0, end - 1);
+      for (let x = 0; x < end; x++) row[x] = this.createEmptyCell();
+      this.markRowDirty(this.cursorY, 0, end);
     } else if (mode === 2) {
       this.eraseTextSizingIntersecting(this.cursorY, this.cursorY, 0, this.cols - 1);
       this.markFullBufferDirty();
       this.buffer[this.cursorY] = this.createEmptyRow();
+      this.markRowDirty(this.cursorY);
     }
-    this.markRowDirty(this.cursorY);
     this.kittyVirtualOriginsDirty = true;
   }
 
@@ -6847,7 +6910,7 @@ export class AnsiParser {
    * 'all'이면 전체 다시 그리기 필요.
    * 사용 시 scrollback.length를 더해서 fullBuffer 인덱스로 변환할 것.
    */
-  getDirtyRows(): Set<number> | 'all' {
+  getDirtyRows(): DirtyRows | 'all' {
     if (this.allDirty) return 'all';
     return this.dirtyRows;
   }
@@ -6859,8 +6922,7 @@ export class AnsiParser {
 
   /** 외부에서 전체 다시 그리기 강제 (visibility change, resize 등) */
   markAllDirty() {
-    this.allDirty = true;
-    this.dirtyRows.clear();
+    this.markAllRowsDirty();
   }
 
   getCursor(): { x: number; y: number } {

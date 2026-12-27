@@ -380,6 +380,17 @@ test("non-reflowing narrowing rejects old- and new-width path fragments until th
   }
 });
 
+test("pane scans recognize all divider glyphs and the Herdr thumb between tracks", () => {
+  const buffer = ["▕", "▐", "▕"].map(rail => row(`│┃║ ▕ ${rail}`)[0]);
+  for (const col of [0, 1, 2, 4, 6]) {
+    expect(isTerminalPathDividerColumn(buffer, 1, col)).toBe(true);
+  }
+  for (const char of ["", "1", "한", "🔎", "─", "├", "▖", "│\u0301", "▐"]) {
+    const rows = Array.from({ length: 3 }, () => [{ char, style: DEFAULT_STYLE }]);
+    expect(isTerminalPathDividerColumn(rows, 1, 0)).toBe(false);
+  }
+});
+
 test("both ends of a three-row pane divider stay bounded at a frame junction", () => {
   for (const junction of ["├", "\x1b[8m│\x1b[0m", "\x1b]8;;/divider\x1b\\│\x1b]8;;\x1b\\"]) {
     const parser = new AnsiParser(8, 7);
@@ -1101,4 +1112,40 @@ test("borderless right margins cannot conceal a hidden cell or another hyperlink
       : { ...margin, style: { ...margin.style, hidden: true } };
     expect(findPathAtCell(buffer, { row: 0, col: 12 })).toBeNull();
   }
+});
+
+test("a thumb loses its divider witnesses when the rail moves or becomes hidden", () => {
+  const p = new AnsiParser(8, 6);
+  p.write("\x1b[?1049h\x1b[?7l\x1b[1;8H▕\x1b[2;8H▐\x1b[3;8H▐\x1b[4;8H▐\x1b[5;8H▐");
+  const divide = () => isTerminalPathDividerColumn(p.getBuffer(), 2, 7);
+  expect(divide()).toBeTrue();
+  p.write("\x1b[1;8H ");
+  expect(divide()).toBeFalse();
+  p.write("\x1b[5;8H▕");
+  expect(divide()).toBeTrue();
+  p.write("\x1b[5;8H\x1b[8m▕\x1b[0m");
+  expect(divide()).toBeFalse();
+  p.write("\x1b[5;8H▕\x1b[3;7HX");
+  expect(divide()).toBeFalse();
+});
+
+test("a long scrollbar keeps the track search bounded for each thumb", () => {
+  const rows = Array.from({ length: 4099 }, (_, y) => row(y === 0 ? " ▕" : " ▐")[0]);
+  expect(isTerminalPathDividerColumn(rows, 4096, 1)).toBeTrue();
+  expect(isTerminalPathDividerColumn(rows, 4097, 1)).toBeFalse();
+});
+
+test("a split path retains its original destination only until one side changes", () => {
+  const p = new AnsiParser(38, 6);
+  const prefix = "/home/user/project/code/";
+  p.write("\x1b[?1049h\x1b[?7l" + ["", prefix, "main.ts", "", "", ""]
+    .map((text, y) => "\x1b[" + (y + 1) + ";1H" + text.padEnd(prefix.length) + "│ side").join(""));
+  const targets = () => [1, 2].map(y => findPathAtCell(p.getBuffer(), { row: y, col: 4 })?.path);
+  expect(targets()).toEqual(Array(2).fill(prefix + "main.ts"));
+  p.write("\x1b[2;2Hh");
+  expect(targets()).toEqual(Array(2).fill(prefix + "main.ts"));
+  p.write("\x1b[3;2Ho");
+  expect(targets()).toEqual([undefined, undefined]);
+  p.write("\x1b[2;1H" + prefix + "\x1b[3;1Hmoin.ts");
+  expect(targets()).toEqual(Array(2).fill(prefix + "moin.ts"));
 });

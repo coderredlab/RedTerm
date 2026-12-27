@@ -1,6 +1,7 @@
 <script lang="ts">
+  import GpuStatus from "$lib/components/GpuStatus.svelte";
   import { onMount } from "svelte";
-  import { settingsStore } from "$lib/stores/settings.svelte";
+  import { settingsStore, WGPU_AVAILABLE } from "$lib/stores/settings.svelte";
   import { deleteKnownHost, listKnownHosts, type KnownHostEntry } from "$lib/tauri/commands";
   import { THEMES } from "$lib/styles/themes";
 
@@ -85,6 +86,26 @@
         </div>
 
         <div class="setting-divider"></div>
+
+        {#if WGPU_AVAILABLE}
+          <div class="setting-row">
+            <div class="gpu-copy">
+              <span class="setting-label" id="wgpu-label">GPU acceleration (wgpu)</span>
+              <GpuStatus />
+            </div>
+            <button
+              type="button"
+              class="toggle"
+              class:active={settingsStore.wgpuEnabled}
+              onclick={() => settingsStore.setWgpuEnabled(!settingsStore.wgpuEnabled)}
+              role="switch"
+              aria-checked={settingsStore.wgpuEnabled}
+              aria-labelledby="wgpu-label"
+              aria-describedby="wgpu-hint"
+            ><span class="toggle-knob"></span></button>
+          </div>
+          <div class="setting-divider"></div>
+        {/if}
 
         <div class="setting-row">
           <span class="setting-label">Keep Screen On</span>
@@ -294,6 +315,11 @@
     background: var(--bg-secondary);
     border-radius: 8px;
     overflow: hidden;
+  }
+
+  .gpu-copy {
+    min-width: 0;
+    margin-right: 12px;
   }
 
   .setting-row {

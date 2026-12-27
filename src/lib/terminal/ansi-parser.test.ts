@@ -3708,3 +3708,20 @@ describe("AnsiParser bell events", () => {
     expect(bells).toBe(0);
   });
 });
+
+test("a printable run keeps its style across wraps but stops at control sequences", () => {
+  const text = "\x1b[31mab한글XYZ😃\x1b[1;34mCD\x1b[2b\x1b[0mEF\r\n\x1b[42mghi";
+  const together = new AnsiParser(8, 6);
+  const split = new AnsiParser(8, 6);
+  together.write(text);
+  for (const point of text) split.write(point);
+  expect(together.getFullBuffer()).toEqual(split.getFullBuffer());
+  expect(together.getFullCursor()).toEqual(split.getFullCursor());
+  const cells = together.getFullBuffer().flat();
+  const style = (char: string) => cells.find((cell) => cell.char === char)!.style;
+  expect(style("a")).toBe(style("X"));
+  expect(style("C").bold).toBe(true);
+  expect(style("D").fg).not.toBe(style("a").fg);
+  expect(style("E").bold).toBe(false);
+  expect(style("g").bg).not.toBe(style("E").bg);
+});

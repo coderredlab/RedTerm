@@ -3,9 +3,9 @@ import {
   installDesktopUpdate,
   relaunchDesktopApp,
   checkDesktopUpdate,
-  confirmAction,
   type DesktopUpdateInfo,
 } from "$lib/tauri/commands";
+import { desktopUpdateError } from "./desktop-update-error";
 
 export type DesktopUpdatePhase =
   | { kind: "idle" }
@@ -20,7 +20,7 @@ function createDesktopUpdate() {
   let phase = $state<DesktopUpdatePhase>({ kind: "idle" });
   /** App-level restart gate (session/document checks) registered by the desktop shell. */
   let restartHandler: (() => Promise<void>) | null = null;
-  /** App-level install confirmation modal; falls back to the native dialog when unset. */
+  /** Require the desktop confirmation modal before a Windows install. */
   let installConfirmHandler: (() => Promise<boolean>) | null = null;
 
   return {
@@ -53,11 +53,8 @@ function createDesktopUpdate() {
       try {
         const update = await checkDesktopUpdate();
         phase = update ? { kind: "available", update } : { kind: "upToDate" };
-      } catch {
-        phase = {
-          kind: "error",
-          message: "Could not check for updates. Please try again.",
-        };
+      } catch (error) {
+        phase = { kind: "error", message: desktopUpdateError(error, "check") };
       }
     },
     async install(
@@ -66,23 +63,20 @@ function createDesktopUpdate() {
       if (phase.kind !== "available") return;
       const update = phase.update;
       if (navigator.userAgent.includes("Windows") && !options.platformWarningAcknowledged) {
-        const confirmed = installConfirmHandler
-          ? await installConfirmHandler()
-          : await confirmAction(
-              "The update installer will close RedTerm to finish installing. Active terminal sessions will be disconnected. Continue?"
-            );
+        const confirmed = await installConfirmHandler?.();
         if (!confirmed) return;
       }
       phase = { kind: "downloading", version: update.version, downloaded: 0, total: null };
+      let downloadedPackage = false;
       try {
         await installDesktopUpdate((downloaded, total) => {
           phase = { kind: "downloading", version: update.version, downloaded, total };
-        });
+        }, () => { downloadedPackage = true; });
         phase = { kind: "ready", update };
-      } catch {
+      } catch (error) {
         phase = {
           kind: "error",
-          message: "The update could not be installed. Please try again.",
+          message: desktopUpdateError(error, downloadedPackage ? "install" : "download"),
         };
       }
     },

@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
+    "build:wgpu": "bun scripts/build-wgpu.ts",
     "dev:desktop": "VITE_REDTERM_TARGET=desktop vite dev",
     "build:desktop": "VITE_REDTERM_TARGET=desktop vite build",
     "preview": "vite preview",
@@ -14,7 +15,8 @@
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri",
     "desktop:dev": "tauri dev --config src-tauri/tauri.desktop.conf.json",
-    "desktop:build": "bun scripts/build-desktop.ts",
+    "desktop:build": "bun scripts/build-wgpu.ts desktop",
+    "desktop:build:canvas": "VITE_REDTERM_WGPU=0 bun scripts/build-desktop.ts",
     "tauri:android:dev": "tauri android build --debug --target aarch64",
     "android:build": "tauri android build --target aarch64",
     "android:bundle:release": "tauri android build --aab --target aarch64"

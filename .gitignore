@@ -21,3 +21,7 @@ play-service-account.json
 **/build/outputs/
 **/build/kotlin/
 **/build/.transforms/
+
+# Generated shared wgpu renderer
+/crates/terminal-wgpu/target/
+/src/lib/terminal/wasm/

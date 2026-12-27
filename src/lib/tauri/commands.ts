@@ -42,12 +42,14 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateInfo | null> {
 }
 
 export async function installDesktopUpdate(
-  onProgress?: (downloaded: number, total: number | null) => void
+  onProgress?: (downloaded: number, total: number | null) => void,
+  onDownloaded?: () => void
 ): Promise<void> {
   const update = pendingDesktopUpdate;
   if (!update) {
     throw new Error("No pending desktop update. Run checkDesktopUpdate first.");
   }
+  await invoke("check_update_installer");
   let downloaded = 0;
   let total: number | null = null;
   await update.downloadAndInstall((event) => {
@@ -57,6 +59,8 @@ export async function installDesktopUpdate(
     } else if (event.event === "Progress") {
       downloaded += event.data.chunkLength;
       onProgress?.(downloaded, total);
+    } else if (event.event === "Finished") {
+      onDownloaded?.();
     }
   }, { timeout: 120_000 });
   pendingDesktopUpdate = null;

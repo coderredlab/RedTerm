@@ -8,6 +8,7 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "exit_application",
             "restart_application",
+            "check_update_installer",
             "list_system_fonts",
             "get_runtime_instance_id",
             "get_keyboard_layout_map",
@@ -65,6 +66,8 @@ fn main() {
             "load_connections",
             "ssh_check_host_key",
             "save_connection",
+            "list_pending_uploaded_ssh_keys",
+            "acknowledge_uploaded_ssh_key",
             "delete_uploaded_ssh_key",
             "delete_connection",
             "ssh_trust_host_key",

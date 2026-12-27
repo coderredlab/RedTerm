@@ -1,5 +1,11 @@
+import { readGpuPreference, useGpu } from "./gpu-preference";
 import { getThemeById, applyThemeCssVars, THEMES } from "$lib/styles/themes";
 import { setKeepScreenOn as setKeepScreenOnNative } from "$lib/tauri/commands";
+
+export const WGPU_AVAILABLE = import.meta.env.VITE_REDTERM_WGPU === "1";
+
+const WGPU_DEFAULT = import.meta.env.VITE_REDTERM_TARGET === "desktop"
+  && import.meta.env.VITE_REDTERM_WGPU_DEFAULT === "1";
 
 const STORAGE_KEY = "redterm.settings.v1";
 
@@ -28,6 +34,7 @@ export interface SettingsData {
   bellNotifications: boolean;
   updateCheckOnStartup: boolean;
   cursorBlink: boolean;
+  wgpuEnabled?: boolean;
 }
 
 const DEFAULTS: SettingsData = {
@@ -79,6 +86,7 @@ function loadFromStorage(): SettingsData {
         typeof parsed.updateCheckOnStartup === "boolean"
           ? parsed.updateCheckOnStartup
           : DEFAULTS.updateCheckOnStartup,
+      wgpuEnabled: readGpuPreference(parsed.wgpuEnabled),
       cursorBlink:
         typeof parsed.cursorBlink === "boolean"
           ? parsed.cursorBlink
@@ -111,6 +119,8 @@ function createSettingsStore() {
   let tabBarPosition = $state<TabBarPosition>(DEFAULTS.tabBarPosition);
   let scrollbackLines = $state(DEFAULTS.scrollbackLines);
   let updateCheckOnStartup = $state(DEFAULTS.updateCheckOnStartup);
+  let loaded = $state(false);
+  let wgpuEnabled = $state(DEFAULTS.wgpuEnabled);
   let cursorBlink = $state(DEFAULTS.cursorBlink);
   let bellNotifications = $state(DEFAULTS.bellNotifications);
 
@@ -125,6 +135,8 @@ function createSettingsStore() {
     scrollbackLines = data.scrollbackLines;
     updateCheckOnStartup = data.updateCheckOnStartup;
     cursorBlink = data.cursorBlink;
+    wgpuEnabled = data.wgpuEnabled;
+    loaded = true;
     bellNotifications = data.bellNotifications;
   }
 
@@ -137,6 +149,7 @@ function createSettingsStore() {
       keepScreenOn,
       updateCheckOnStartup,
       cursorBlink,
+      wgpuEnabled,
       bellNotifications,
       tabBarPosition,
       scrollbackLines,
@@ -152,6 +165,7 @@ function createSettingsStore() {
     get tabBarPosition() { return tabBarPosition; },
     get scrollbackLines() { return scrollbackLines; },
     get updateCheckOnStartup() { return updateCheckOnStartup; },
+    get wgpuEnabled() { return loaded && useGpu(WGPU_AVAILABLE, wgpuEnabled, WGPU_DEFAULT); },
     get cursorBlink() { return cursorBlink; },
     get bellNotifications() { return bellNotifications; },
 
@@ -202,6 +216,11 @@ function createSettingsStore() {
 
     setUpdateCheckOnStartup(v: boolean) {
       updateCheckOnStartup = v;
+      persist();
+    },
+
+    setWgpuEnabled(v: boolean) {
+      wgpuEnabled = v;
       persist();
     },
 

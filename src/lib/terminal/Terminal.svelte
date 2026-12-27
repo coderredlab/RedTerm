@@ -28,7 +28,7 @@
   import { AnsiParser, type Cell, type TerminalOscEvent, type TerminalSnapshot } from "./ansi-parser";
   import { decodeTerminalSnapshot, encodeTerminalSnapshot } from "./snapshot-codec";
   import { shouldShowTerminalNotification } from "./osc-notifications";
-  import { canPaceTextChunks, TextFramePacer } from './text-frame-pacer';
+  import { classifyTextChunks, subscribeCursorBlink, TextFramePacer, textFrames } from './text-frame-pacer';
   import { CanvasRenderer } from './CanvasRenderer';
   import {
     MAX_CLIPBOARD_IMAGE_BYTES,
@@ -70,6 +70,7 @@
   import { terminalModesStore } from "$lib/stores/terminal-modes.svelte";
   import { terminalModalGate } from "$lib/stores/terminal-modal-gate.svelte";
   import { ctrlKey, altKey, getArrowKeyCode } from "$lib/utils/key-mapper";
+  import { gpuPanes } from "$lib/stores/gpu-status";
   import { settingsStore, terminalFontStack } from "$lib/stores/settings.svelte";
   import { createStartupScriptDispatcher, type StartupScriptDispatcher } from "./startup-script";
   import { findPathAtCell, resolveTerminalPath, type TerminalPathMatch } from "./terminal-paths";
@@ -193,16 +194,12 @@
 
   // Cursor blink follows the user setting; off keeps a solid cursor.
   $effect(() => {
-    if (cursorInterval !== null) {
-      window.clearInterval(cursorInterval);
-      cursorInterval = null;
-    }
     if (!settingsStore.cursorBlink) {
       cursorVisible = true;
       requestRedraw();
       return;
     }
-    cursorInterval = window.setInterval(() => {
+    return subscribeCursorBlink(() => {
       if (
         destroyed || !renderer || !parser || !connected || !terminalSurfaceVisible
         || document.visibilityState !== "visible" || !parserCursorVisible
@@ -221,8 +218,9 @@
       cursorVisible = !cursorVisible;
       // A queued frame will paint the new phase at the correct position.
       if (redrawPending || updatePending || top !== viewportTop) return;
+      if (textPacer && textFrames.has(textPacer) && textPacer.delay(performance.now()) <= 32) return;
       renderer.blinkCursor(cursorVisible, cursorPos.x, screenY, buffer[cursorPos.y]?.[cursorPos.x]);
-    }, 530);
+    }, isLinuxDesktop);
   });
   let sessionId: string | null = null;
   let unlisten: (() => void) | null = null;
@@ -247,9 +245,11 @@
   let parserCursorVisible = $state(true);
   let viewportTop = $state(0);
   let viewportHeight = $state(0);
+  let canvasHost: HTMLDivElement | undefined = $state();
   let canvasEl: HTMLCanvasElement | undefined = $state();
   let heightFiller: HTMLDivElement | undefined = $state();
   let renderer: CanvasRenderer | null = null;
+  const retryGpu = () => renderer?.retryGpu();
   let destroyed = false;
   let parserGeneration = 0;
   let pendingHostKeyChallenge = $state<HostKeyPromptChallenge | null>(null);
@@ -336,7 +336,6 @@
 
 
   // Cursor blink
-  let cursorInterval: number | null = null;
   let blurHandler: ((e: FocusEvent) => void) | null = null;
   let pasteHandler: ((e: ClipboardEvent) => void) | null = null;
   let androidImagePasteHandler: ((e: Event) => void) | null = null;
@@ -562,7 +561,7 @@
   function pointerToCell(e: { clientX: number; clientY: number }): { row: number; col: number } {
     if (!scrollContainer) return { row: 0, col: 0 };
     const scrollRect = scrollContainer.getBoundingClientRect();
-    const canvasLeft = canvasEl?.getBoundingClientRect().left ?? scrollRect.left;
+    const canvasLeft = canvasHost?.getBoundingClientRect().left ?? scrollRect.left;
     const x = e.clientX - canvasLeft - TERMINAL_HORIZONTAL_PADDING_PX;
     const y = e.clientY - scrollRect.top + scrollContainer.scrollTop;
     const col = Math.max(0, Math.min(cols - 1, Math.floor(x / charWidth)));
@@ -576,7 +575,7 @@
   } {
     if (!scrollContainer) return { row: 0, col: 0 };
     const scrollRect = scrollContainer.getBoundingClientRect();
-    const canvasLeft = canvasEl?.getBoundingClientRect().left ?? scrollRect.left;
+    const canvasLeft = canvasHost?.getBoundingClientRect().left ?? scrollRect.left;
     return terminalMouseCellFromPoint({
       clientX: point.clientX,
       clientY: point.clientY,
@@ -1168,7 +1167,8 @@
   // Selection drag handles are a touch UX (mobile); the desktop build
   // selects by mouse drag directly.
   const isDesktopTarget = import.meta.env.VITE_REDTERM_TARGET === "desktop";
-  const textPacer = isDesktopTarget && /Linux/.test(navigator.userAgent) ? new TextFramePacer() : null;
+  const isLinuxDesktop = isDesktopTarget && /Linux/.test(navigator.userAgent);
+  const textPacer = isLinuxDesktop ? new TextFramePacer() : null;
   const isAndroidTarget = !isDesktopTarget && /Android/i.test(navigator.userAgent);
 
   let bottomScrollTop: number | null = null;
@@ -1205,25 +1205,38 @@
     const fracOffsetY = viewportTop % charHeight;
     const endRow = Math.min(startRow + rows + 2, buf.length);
 
-    renderer.clear();
-    renderer.beginDraw(fracOffsetY);
-    const images = parser.getImages(startRow, endRow);
-    renderer.drawImages(images, startRow, endRow, 'background');
-    renderer.drawVisibleRowBackgrounds(buf, startRow, endRow);
-    renderer.drawImages(images, startRow, endRow, 'below');
-    renderer.drawVisibleRowText(buf, startRow, endRow);
-    renderer.drawImages(images, startRow, endRow, 'above');
+    paintViewport(buf, startRow, endRow, fracOffsetY, true);
+  }
 
-    drawSelectionIfActive(startRow);
+  // Every target uses the same frame, including redraws after resize, scroll
+  // or resume. A backend can decline a frame without consuming its dirty rows.
+  function paintViewport(buf: Cell[][], start: number, end: number, offset: number, force: boolean) {
+    if (!renderer || !parser) return;
+    const scrollback = parser.getScrollbackLength();
+    const dirty = parser.getDirtyRows();
+    const images = parser.getImages(start, end);
+    const row = cursorPos.y - start;
+    const cursor = connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)
+      && row >= 0 && row < rows + 2 ? { col: cursorPos.x, row } : null;
+    const plain = (renderer.gpuReady || !force) && !selectionMode && images.length === 0 &&
+      renderer.isPlainText(buf, start, end, scrollback, dirty);
+    if (plain && renderer.gpuReady && renderer.drawGpuFrame(
+      buf, start, end, offset, scrollback, force ? 'all' : dirty, cursor,
+    )) return;
 
-    // 커서
-    if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
-      const cursorScreenY = cursorPos.y - startRow;
-      if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
-        renderer.drawCursor(cursorPos.x, cursorScreenY, buf[cursorPos.y]?.[cursorPos.x]);
-      }
+    if (plain && !force) {
+      renderer.drawTextFrame(buf, start, end, offset, scrollback, dirty);
+    } else {
+      renderer.clear();
+      renderer.beginDraw(offset);
+      renderer.drawImages(images, start, end, 'background');
+      renderer.drawVisibleRowBackgrounds(buf, start, end);
+      renderer.drawImages(images, start, end, 'below');
+      renderer.drawVisibleRowText(buf, start, end);
+      renderer.drawImages(images, start, end, 'above');
     }
-
+    drawSelectionIfActive(start);
+    if (cursor) renderer.drawCursor(cursor.col, cursor.row, buf[cursorPos.y]?.[cursor.col]);
     renderer.endDraw();
   }
 
@@ -1256,7 +1269,15 @@
         defaultBg: theme.colors.terminalBg,
         cursorColor: theme.colors.terminalCursor,
         onImageLoad: requestRedraw,
-      });
+        onGpuState(state) {
+          if (state) gpuPanes.set(retryGpu, state);
+          else gpuPanes.delete(retryGpu);
+        },
+      }, isLinuxDesktop);
+      // The first resize precedes IntersectionObserver. Wait for a visible
+      // pane so startup never allocates and immediately discards a GPU surface.
+      renderer.suspend();
+      renderer.setGpuEnabled(settingsStore.wgpuEnabled);
     }
     measureFont();
     calculateSize();
@@ -1455,21 +1476,7 @@
           const fracOffsetY = viewportTop % charHeight;
           const endRow = Math.min(startRow + rows + 2, buf.length);
 
-          renderer.clear();
-          renderer.beginDraw(fracOffsetY);
-          const images = parser.getImages(startRow, endRow);
-          renderer.drawImages(images, startRow, endRow, 'background');
-          renderer.drawVisibleRowBackgrounds(buf, startRow, endRow);
-          renderer.drawImages(images, startRow, endRow, 'below');
-          renderer.drawVisibleRowText(buf, startRow, endRow);
-          renderer.drawImages(images, startRow, endRow, 'above');
-          if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
-            const cursorScreenY = cursorPos.y - startRow;
-            if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
-              renderer.drawCursor(cursorPos.x, cursorScreenY, buf[cursorPos.y]?.[cursorPos.x]);
-            }
-          }
-          renderer.endDraw();
+          paintViewport(buf, startRow, endRow, fracOffsetY, true);
         };
         // 3중 보장: 즉시 + 다음 repaint + DOM 안정화 후
         forceScrollToBottomAndRedraw();
@@ -1599,6 +1606,22 @@
   }
 
   let updatePending = false;
+  function clearTextFrameTimer() {
+    if (textPacer) textFrames.cancel(textPacer);
+  }
+
+  function presentDeferredText() {
+    updateBuffer(false, { textReady: true });
+  }
+
+  function prioritizeInteractiveOutput() {
+    textPacer?.input(performance.now());
+    if (textPacer && textFrames.has(textPacer)) {
+      clearTextFrameTimer();
+      updateBuffer();
+    }
+  }
+
   let redrawPending = false;
   let isComposing = $state(false);
   let compositionText = $state("");
@@ -1666,6 +1689,7 @@
   let pendingDataCharacters = 0;
 
   function clearPendingOutput() {
+    clearTextFrameTimer();
     pendingDataChunks = [];
     pendingDataHead = 0;
     pendingDataCharacters = 0;
@@ -1822,7 +1846,7 @@
     }, Math.max(MIN_IMAGE_ANIMATION_DELAY_MS, delay));
   }
 
-  function updateBuffer(force = false, options: { preserveViewport?: boolean } = {}) {
+  function updateBuffer(force = false, options: { preserveViewport?: boolean; textReady?: boolean } = {}) {
     // force=true: 앱 복귀 시 selection/throttle 무시하고 강제 렌더링
     if (!force && selectionMode) {
       pendingSelectionRefresh = true;
@@ -1857,27 +1881,32 @@
     }
 
     if (!force && updatePending) return;
+    // Finishing a parser slice is not a new output event. Drain it on
+    // the next animation frame without resetting the current burst.
+    if (!options.textReady && textPacer && renderer && parser && pendingDataHead === 0) {
+      // Coalesce before scheduling a WebKit frame. The parser and link hit
+      // testing stay aligned with the last paint. Never delay a partially
+      // consumed slice, a protocol request, or an interactive echo.
+      const output = !force && nearBottom && !sshDataPaused && !selectionMode &&
+        !isComposing && terminalSurfaceVisible && renderer.hasTextFrame() &&
+        !parser.isSynchronizedOutput() &&
+        pendingDataCharacters > 0 && pendingDataCharacters <= 32 * 1024 &&
+        classifyTextChunks(pendingDataChunks, pendingDataHead);
+      const now = performance.now();
+      if (textPacer.defer(now, output, !document.hasFocus(), renderer.largeGpuFrame)) {
+        textFrames.schedule(textPacer, now, presentDeferredText);
+        return;
+      }
+      clearTextFrameTimer();
+    }
     updatePending = true;
-
-    requestAnimationFrame((frameTime) => {
+    requestAnimationFrame(() => {
       updatePending = false;
       if (!parser || !renderer) return;
 
       // Parse within a fixed per-frame budget. Synchronized-output markers
       // still pass through this path, so a closing marker cannot deadlock.
       const receivedOutput = pendingDataHead < pendingDataChunks.length;
-      // WebKitGTK composites a whole surface per canvas change. Coalesce
-      // small text bursts *before* mutating the parser: pointer hit-testing
-      // must see the same URLs and file paths as the displayed cells.
-      if (textPacer?.defer(frameTime,
-        receivedOutput && !force && nearBottom && !sshDataPaused && !selectionMode &&
-        !isComposing && terminalSurfaceVisible && renderer.hasTextFrame() &&
-        !parser.isSynchronizedOutput() && pendingDataCharacters <= 4096 &&
-        canPaceTextChunks(pendingDataChunks, pendingDataHead))) {
-        // Leave the bytes queued. Even a final quiet burst gets another RAF.
-        updateBuffer();
-        return;
-      }
       if (receivedOutput) {
         processPendingOutputSlice(force);
         if (sessionId) {
@@ -1909,8 +1938,6 @@
         }
         return;
       }
-
-      const newScrollbackLength = parser.getScrollbackLength();
 
       const newBuffer = parser.getFullBuffer();
       buffer = newBuffer;
@@ -1946,34 +1973,7 @@
       // 숨은 표면은 raster를 생략한다 — 파싱과 상태 갱신은 계속 실행되며,
       // drawImages가 디코드 이미지 캐시를 다시 채우지 않도록 한다.
       if (terminalSurfaceVisible) {
-        const images = parser.getImages(startRow, endRow);
-        const dirty = parser.getDirtyRows();
-        const plain = !force && !selectionMode && images.length === 0 &&
-          renderer.isPlainText(newBuffer, startRow, endRow, newScrollbackLength, dirty);
-        if (plain) {
-          renderer.drawTextFrame(newBuffer, startRow, endRow, fracOffsetY,
-            newScrollbackLength, dirty);
-        } else {
-          renderer.clear();
-          renderer.beginDraw(fracOffsetY);
-          renderer.drawImages(images, startRow, endRow, 'background');
-          renderer.drawVisibleRowBackgrounds(newBuffer, startRow, endRow);
-          renderer.drawImages(images, startRow, endRow, 'below');
-          renderer.drawVisibleRowText(newBuffer, startRow, endRow);
-          renderer.drawImages(images, startRow, endRow, 'above');
-        }
-
-        drawSelectionIfActive(startRow);
-
-        // 커서 그리기
-        const cursorScreenY = cursorPos.y - startRow;
-        if (connected && cursorVisible && parserCursorVisible && !(isDesktopTarget && isComposing)) {
-          if (cursorScreenY >= 0 && cursorScreenY < rows + 2) {
-            renderer.drawCursor(cursorPos.x, cursorScreenY, newBuffer[cursorPos.y]?.[cursorPos.x]);
-          }
-        }
-
-        renderer.endDraw();
+        paintViewport(newBuffer, startRow, endRow, fracOffsetY, force);
       }
       parser.clearDirtyRows();
       scheduleImageAnimation();
@@ -2422,7 +2422,7 @@
   }
 
   function sendSessionData(bytes: Uint8Array, source: "input" | "pointer" | "response" = "input") {
-    if (source !== "response") textPacer?.input(performance.now());
+    if (source !== "response") prioritizeInteractiveOutput();
     const targetSessionId = sessionId;
     if (!targetSessionId) return;
     const generation = connectionGeneration;
@@ -3181,6 +3181,12 @@
     }
   });
 
+  // Switching the drawing backend leaves the parser, PTY and scroll position intact.
+  $effect(() => {
+    const enabled = settingsStore.wgpuEnabled;
+    renderer?.setGpuEnabled(enabled);
+  });
+
   // 설정 변경 감지 — 폰트 크기
   $effect(() => {
     const fs = settingsStore.fontSize;
@@ -3217,7 +3223,7 @@
   });
 
   function handleScreenPointerDown(e: PointerEvent) {
-    textPacer?.input(performance.now());
+    prioritizeInteractiveOutput();
     if (pendingTerminalPathLookup) invalidateTerminalPathLookup();
     if (statusMessage) return;
 
@@ -3423,6 +3429,7 @@
   }
 
   function handleWindowFocus() {
+    if (textPacer && textFrames.has(textPacer)) prioritizeInteractiveOutput();
     if (!isDesktopTarget || !interactive || terminalContainer?.closest("[inert]")) return;
     const active = document.activeElement;
     if (active instanceof HTMLElement && active !== hiddenInput &&
@@ -3779,7 +3786,7 @@
 
   // Composition handlers for Korean/CJK input
   function handleCompositionStart() {
-    textPacer?.input(performance.now());
+    prioritizeInteractiveOutput();
     // A new composition is an observable boundary if the previous one ended
     // without compositionend; elapsed time alone must not send marked text.
     if (isAndroidTarget && androidRejectingMiddleComposition) finishRejectedAndroidComposition();
@@ -4947,7 +4954,7 @@
   }
 
   function queueWrite(data: string) {
-    textPacer?.input(performance.now());
+    prioritizeInteractiveOutput();
     const queuedSessionId = sessionId;
     if (!queuedSessionId || data.length === 0) return;
     pendingWrite += data;
@@ -5135,15 +5142,13 @@
     hangulComposer.reset();
     pendingCommitKey = null;
     pendingHangulEchoCells = 0;
+    clearTextFrameTimer();
     if (deferredUpdateTimer) {
       clearTimeout(deferredUpdateTimer);
       deferredUpdateTimer = null;
     }
     clearSynchronizedOutputTimer();
     clearImageAnimationTimer();
-    if (cursorInterval) {
-      clearInterval(cursorInterval);
-    }
     parser = null;
     if (renderer) {
       renderer.destroy();
@@ -5623,6 +5628,7 @@
   <!-- Terminal screen (scrollable) -->
   <div
     class="terminal-screen"
+    class:linux-scrollbar={isLinuxDesktop}
     class:selection-mode={selectionMode}
     class:remote-scroll={remoteTouchScroll}
     class:path-link={hoveredPath !== null}
@@ -5645,11 +5651,10 @@
     <!-- Height filler for native scrolling -->
     <div bind:this={heightFiller} class="height-filler"></div>
 
-    <!-- Canvas -->
-    <canvas
-      bind:this={canvasEl}
-      class="terminal-canvas"
-    ></canvas>
+    <!-- Keep a single sticky origin for hit testing and both drawing layers. -->
+    <div bind:this={canvasHost} class="terminal-canvas">
+      <canvas bind:this={canvasEl}></canvas>
+    </div>
 
     {#if !isDesktopTarget && selectionMode && selectionStart && selectionEnd}
       <button
@@ -6188,6 +6193,22 @@
     background: var(--terminal-bg, #1a0f0f);
   }
 
+  /* WebKitGTK keeps compositing for several seconds after each native
+     overlay scrollbar fade starts. Use the themed WebKit thumb in the
+     four pixels of trailing padding without changing the PTY columns. */
+  .terminal-screen.linux-scrollbar {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+
+  .terminal-screen.linux-scrollbar::-webkit-scrollbar {
+    width: 4px;
+  }
+
+  .terminal-screen.linux-scrollbar::-webkit-scrollbar-thumb {
+    border: 0;
+  }
+
   .terminal-screen.path-link { cursor: pointer; }
 
   .terminal-screen.remote-scroll {
@@ -6197,6 +6218,10 @@
   .terminal-screen.selection-mode {
     cursor: text;
     touch-action: none;
+  }
+
+  .terminal-canvas > canvas {
+    display: block;
   }
 
   .terminal-canvas {

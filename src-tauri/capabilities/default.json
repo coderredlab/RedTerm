@@ -43,6 +43,8 @@
     "allow-load-connections",
     "allow-ssh-check-host-key",
     "allow-save-connection",
+    "allow-list-pending-uploaded-ssh-keys",
+    "allow-acknowledge-uploaded-ssh-key",
     "allow-delete-uploaded-ssh-key",
     "allow-delete-connection",
     "allow-ssh-trust-host-key",

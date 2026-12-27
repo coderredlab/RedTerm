@@ -1,0 +1,11 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "app": {
+    "security": {
+      "csp": {
+        "script-src": "'self' 'wasm-unsafe-eval'",
+        "connect-src": "'self' ipc: http://ipc.localhost"
+      }
+    }
+  }
+}

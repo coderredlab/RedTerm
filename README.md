@@ -12,7 +12,9 @@ The desktop app combines SSH sessions, local shells, split panes, an SFTP file b
 
 ## Download
 
-Desktop installers are published on the [GitHub Releases](https://github.com/coderredlab/RedTerm/releases) page.
+Download the [latest stable desktop release](https://github.com/coderredlab/RedTerm/releases/latest). To try a beta, install a version marked **Pre-release** on the [releases page](https://github.com/coderredlab/RedTerm/releases).
+
+**Settings → Updates** shows your installed version and channel. Stable builds only offer newer stable releases. Beta builds only offer newer betas. To switch channels, install the desired release manually. The two channels share application settings and saved connections.
 
 | Platform | Packages |
 | --- | --- |
@@ -116,11 +118,17 @@ Run the desktop app with hot reload:
 bun run desktop:dev
 ```
 
-Build a desktop installer for the current platform:
+The installer includes the [shared wgpu renderer](crates/terminal-wgpu/README.md). New Linux desktop profiles use it automatically. Windows and macOS users can enable it in **Settings → Terminal**. A saved choice takes precedence. If the WebView cannot render a verified frame, the session continues on Canvas.
+
+Build a desktop installer using the wasm-bindgen version pinned in `crates/terminal-wgpu/Cargo.lock`.
 
 ```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version '=0.2.130' --locked
 bun run desktop:build
 ```
+
+Use `bun run desktop:build --no-bundle` to compile the application without packaging. For a Canvas-only build without the Wasm toolchain, run `bun run desktop:build:canvas`.
 
 Run the checks used by continuous integration:
 

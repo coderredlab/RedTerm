@@ -1,7 +1,8 @@
 <script lang="ts">
+  import GpuStatus from "$lib/components/GpuStatus.svelte";
   import { onMount, tick } from "svelte";
 
-  import { settingsStore, terminalFontStack } from "$lib/stores/settings.svelte";
+  import { settingsStore, terminalFontStack, WGPU_AVAILABLE } from "$lib/stores/settings.svelte";
   import { isLightTheme, THEMES } from "$lib/styles/themes";
   import { getAppVersion } from "$lib/tauri/commands";
   import { desktopUpdateStore } from "./desktop-update.svelte";
@@ -579,6 +580,27 @@
             ><span class="toggle-knob"></span></button>
           </div>
         </section>
+        {#if WGPU_AVAILABLE}
+          <section class="settings-section">
+            <div class="section-label">Rendering</div>
+            <div class="toggle-row">
+              <div class="toggle-copy">
+                <span class="control-label" id="wgpu-label">GPU acceleration (wgpu)</span>
+                <GpuStatus />
+              </div>
+              <button
+                type="button"
+                class="toggle"
+                class:active={settingsStore.wgpuEnabled}
+                role="switch"
+                aria-checked={settingsStore.wgpuEnabled}
+                aria-labelledby="wgpu-label"
+                aria-describedby="wgpu-hint"
+                onclick={() => settingsStore.setWgpuEnabled(!settingsStore.wgpuEnabled)}
+              ><span class="toggle-knob"></span></button>
+            </div>
+          </section>
+        {/if}
         {:else if activeSection === "appearance"}
 
         <section class="settings-section">
@@ -668,6 +690,11 @@
 
         <section class="settings-section">
           <div class="section-label">Updates</div>
+          {#if appVersion}
+            <div class="control-hint">
+              RedTerm {appVersion} · {appVersion.includes("-beta.") ? "Beta" : "Stable"} channel
+            </div>
+          {/if}
           <div class="toggle-row">
             <div class="toggle-copy">
               <span class="control-label" id="auto-update-label">Check for updates automatically</span>

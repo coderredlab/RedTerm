@@ -8,6 +8,8 @@ use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
 mod commands;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod desktop_updates;
 mod ssh;
 mod storage;
 
@@ -27,17 +29,18 @@ const APP_EXIT_REQUESTED_EVENT: &str = "app-exit-requested";
 const CONFIRM_QUIT_MENU_ID: &str = "redterm-confirm-quit";
 
 use commands::{
-    cancel_voice_input, check_voice_input_permissions, delete_known_host, exit_application,
-    get_keyboard_layout_map, get_runtime_instance_id, install_keyboard_layout_change_listener,
-    list_known_hosts, list_system_fonts, list_voice_input_languages, preview_cache_acquire,
-    preview_cache_release, read_clipboard_image, read_clipboard_text,
-    request_voice_input_permissions, restart_application, set_keep_screen_on, set_keyboard_visible,
-    sftp_create_dir, sftp_create_file, sftp_download_file, sftp_download_to_dir, sftp_home_dir,
-    sftp_list_dir, sftp_read_file, sftp_remove_path, sftp_save_copy, ssh_check_host_key,
-    ssh_connect, ssh_disconnect, ssh_get_session_output, ssh_get_session_snapshot, ssh_resize,
-    ssh_session_exists, ssh_store_session_snapshot, ssh_trust_host_key, ssh_upload_clipboard_image,
-    ssh_upload_clipboard_image_from_local_path, ssh_write, start_voice_input, stop_voice_input,
-    write_clipboard_text, HostKeyChallengeStore, RuntimeState, SessionManager,
+    cancel_voice_input, check_update_installer, check_voice_input_permissions, delete_known_host,
+    exit_application, get_keyboard_layout_map, get_runtime_instance_id,
+    install_keyboard_layout_change_listener, list_known_hosts, list_system_fonts,
+    list_voice_input_languages, preview_cache_acquire, preview_cache_release, read_clipboard_image,
+    read_clipboard_text, request_voice_input_permissions, restart_application, set_keep_screen_on,
+    set_keyboard_visible, sftp_create_dir, sftp_create_file, sftp_download_file,
+    sftp_download_to_dir, sftp_home_dir, sftp_list_dir, sftp_read_file, sftp_remove_path,
+    sftp_save_copy, ssh_check_host_key, ssh_connect, ssh_disconnect, ssh_get_session_output,
+    ssh_get_session_snapshot, ssh_resize, ssh_session_exists, ssh_store_session_snapshot,
+    ssh_trust_host_key, ssh_upload_clipboard_image, ssh_upload_clipboard_image_from_local_path,
+    ssh_write, start_voice_input, stop_voice_input, write_clipboard_text, HostKeyChallengeStore,
+    RuntimeState, SessionManager,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use commands::{
@@ -83,6 +86,13 @@ fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunEvent) {
 
 #[cfg(not(target_os = "macos"))]
 fn handle_run_event(_: &tauri::AppHandle, _: tauri::RunEvent) {}
+
+#[cfg(target_os = "linux")]
+fn opaque_main_webview(window: &tauri::utils::config::WindowConfig) -> bool {
+    window.label == "main"
+        && !window.transparent
+        && window.background_color.is_some_and(|color| color.3 == 255)
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -130,7 +140,13 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .default_version_comparator(|installed, release| {
+                    desktop_updates::should_offer(&installed, &release.version)
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .manage(Arc::new(LocalShellManager::new()))
         .manage(DesktopClipboardState::default());
@@ -148,6 +164,15 @@ pub fn run() {
                 use tauri::Manager as _;
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_decorations(false);
+                    // The full-window WebView supplies its own opaque background.
+                    // Avoid GTK filling every pixel behind it on every draw.
+                    #[cfg(target_os = "linux")]
+                    if app.config().app.windows.iter().any(opaque_main_webview) {
+                        use gtk::prelude::WidgetExt;
+                        if let Ok(root) = window.gtk_window() {
+                            root.set_app_paintable(true);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -158,6 +183,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             exit_application,
             restart_application,
+            check_update_installer,
             list_system_fonts,
             get_runtime_instance_id,
             get_keyboard_layout_map,
@@ -280,6 +306,27 @@ mod tests {
     fn native_exit_requires_confirmation_but_confirmed_exit_does_not() {
         assert!(super::should_confirm_app_exit(false));
         assert!(!super::should_confirm_app_exit(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gtk_skips_the_background_only_for_the_opaque_main_webview() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.desktop.conf.json")).unwrap();
+        let mut window: tauri::utils::config::WindowConfig =
+            serde_json::from_value(config["app"]["windows"][0].clone()).unwrap();
+        assert!(super::opaque_main_webview(&window));
+
+        window.label = "secondary".into();
+        assert!(!super::opaque_main_webview(&window));
+        window.label = "main".into();
+        window.transparent = true;
+        assert!(!super::opaque_main_webview(&window));
+        window.transparent = false;
+        window.background_color.as_mut().unwrap().3 = 254;
+        assert!(!super::opaque_main_webview(&window));
+        window.background_color = None;
+        assert!(!super::opaque_main_webview(&window));
     }
 
     #[test]

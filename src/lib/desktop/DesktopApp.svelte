@@ -1169,7 +1169,7 @@
     open={updateErrorPrompt !== null}
     title="Update failed"
     message={updateErrorPrompt ?? ""}
-    detail="The current version keeps running. You can retry from Settings → Updates."
+    detail="The current version keeps running."
     confirmLabel="Close"
     destructive={false}
     onCancel={() => (updateErrorPrompt = null)}
