@@ -1,0 +1,26 @@
+{
+  "version": "1.8.0-beta.1",
+  "pub_date": "2026-12-27T09:13:06.453Z",
+  "platforms": {
+    "linux-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSWmdPOWNpcklhbk9kVlQxbFo3VEJTSkROVUZ6UjloZkZLL2RWZHV2Q3gxNUNhL1NLVzVObE5ocTZqS2ozd3U1cFNPMVVoWVhRT0gvYU1EWkZqb0NxMmRZWWFzQ0hHbXc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzYyNzMwCWZpbGU6UmVkVGVybSBEZXNrdG9wXzEuOC4wLWJldGEuMV9hbWQ2NC5BcHBJbWFnZQp5b1oxbGNWelRWNjRNNGVYYTVHTmFYY05saFl3cmt0NEdHZ0xQdlgrckRLRFQyOUdBRzNWeHNhNGJFQkkwaFI5anJqZjhVSUtHRHM3bVgvdWllVjhCdz09Cg==",
+      "url": "https://github.com/coderredlab/RedTerm/releases/download/v1.8.0-beta.1/RedTerm.Desktop_1.8.0-beta.1_amd64.AppImage"
+    },
+    "linux-x86_64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSWmdPOWNpcklhbkJvaVZyVG1RZWFkSDJiY3dyYnNSRGRoY2VqMTMyVWQ0YXpMTjNUN2xyMUhYczgzcWNQTGsyYjVEZjl2TE1hcVNQT25GR2s1OEJIQlR4QVpQUm54bXdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzYyNzMxCWZpbGU6UmVkVGVybSBEZXNrdG9wXzEuOC4wLWJldGEuMV9hbWQ2NC5kZWIKYi9HNjNqNWhDYjY3cXpycGkzbkVtU1pzSnFIVGdIdzVCNXNuSXhnRkFPZERZVXp3YWRrMXZXak1RQUwwTVd0aHFna0F3MUR1ZXpTVndVU003dG9kRGc9PQo=",
+      "url": "https://github.com/coderredlab/RedTerm/releases/download/v1.8.0-beta.1/RedTerm.Desktop_1.8.0-beta.1_amd64.deb"
+    },
+    "darwin-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSWmdPOWNpcklhbkdadzNRaUpEOVNVREk2TEE4OWpzbkorT1FyeGo0aWRBME1jMTBqSDFtYitQWVVhY2JXK3BaOURySDgwN1N4MDFrMG1qMlpwbWRMMHNqQWoyOENqUmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzYyMDg1CWZpbGU6UmVkVGVybSBEZXNrdG9wLmFwcC50YXIuZ3oKd1JRSUNwb1JpSk5WenlaTUVCMjdEWkhKSVFPaU0ycGN5VU5FYUtlMElxVUhsMERuUzBXb0ZLM0w4V1BSeHkrUWo1K0xtV0FQTndnZHZ3dWxVVFlyRHc9PQo=",
+      "url": "https://github.com/coderredlab/RedTerm/releases/download/v1.8.0-beta.1/RedTerm.Desktop.app.tar.gz"
+    },
+    "darwin-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSWmdPOWNpcklhbkdadzNRaUpEOVNVREk2TEE4OWpzbkorT1FyeGo0aWRBME1jMTBqSDFtYitQWVVhY2JXK3BaOURySDgwN1N4MDFrMG1qMlpwbWRMMHNqQWoyOENqUmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzYyMDg1CWZpbGU6UmVkVGVybSBEZXNrdG9wLmFwcC50YXIuZ3oKd1JRSUNwb1JpSk5WenlaTUVCMjdEWkhKSVFPaU0ycGN5VU5FYUtlMElxVUhsMERuUzBXb0ZLM0w4V1BSeHkrUWo1K0xtV0FQTndnZHZ3dWxVVFlyRHc9PQo=",
+      "url": "https://github.com/coderredlab/RedTerm/releases/download/v1.8.0-beta.1/RedTerm.Desktop.app.tar.gz"
+    },
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSWmdPOWNpcklhbklnUVVKK3BPWFU1UnEwUXhSNy9idWNBeG9zbTRVUU56RzBoZUNuN0Fmb1VtaW11dE10ZDR5SmU0ckN4TE9hd1dnaVhRK2VvOFhLWTNVYkYyVElab2dFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzYxNjA0CWZpbGU6UmVkVGVybSBEZXNrdG9wXzEuOC4wLWJldGEuMV94NjQtc2V0dXAuZXhlCjlsa2N0WWlWZStOY1BuTlIxR3hIa28zTi9sTURiRlduL0ZOekFWQWFHRENWbGx1WERkNkRuUDRQM2VuY3FjNG9NTDNMc0J5TnIvVzh5VHh0bHBkR0F3PT0K",
+      "url": "https://github.com/coderredlab/RedTerm/releases/download/v1.8.0-beta.1/RedTerm.Desktop_1.8.0-beta.1_x64-setup.exe"
+    }
+  }
+}
